@@ -21,38 +21,80 @@ struct OggCrc32Table {
 	tbl: List[U32]
 }
 
-unsafe var oggCrc32Flag: sync.OnceFlag = sync.OnceFlag.New()
-unsafe var oggCrc32Cache: ?OggCrc32Table = .None
+/// Shared lazy-init slot for the Ogg CRC-32 table (also testable in isolation).
+pub struct OggCrc32Slot {
+	lock: sync.SpinLock
+	cache: ?OggCrc32Table
+}
+
+unsafe var oggCrc32Slot: OggCrc32Slot = OggCrc32Slot{ lock: sync.SpinLock.New(); cache: .None }
+
+fun BuildOggCrc32Table() -> OggCrc32Table {
+	let tbl: List[U32] = []
+	var i: I64 = 0
+	for i < 256 {
+		var c: U32 = i as U32 << 24u32
+		var bit: I64 = 0
+		for bit < 8 {
+			if c & 0x80000000u32 != 0u32 {
+				c = c << 1u32 ^ 0x04C11DB7u32
+			} else {
+				c = c << 1u32
+			}
+			bit += 1
+		}
+		tbl.Push(c)
+		i += 1
+	}
+	OggCrc32Table{ tbl: tbl }
+}
+
+def OggCrc32Slot {
+	fun Get(var self) -> OggCrc32Table {
+		match self.cache {
+			.Some(v) => return v
+			.None => {}
+		}
+		if self.lock.TryLock() {
+			match self.cache {
+				.Some(v) => {
+					self.lock.Unlock()
+					return v
+				}
+				.None => {}
+			}
+			let built = BuildOggCrc32Table()
+			self.cache = .Some(built)
+			self.lock.Unlock()
+			return built
+		}
+		// Another caller is building the table: never spin (cooperative coroutines could
+		// deadlock on the owner). Re-check the published cache; if still unavailable,
+		// compute an independent table for this caller so results are always complete.
+		match self.cache {
+			.Some(v) => return v
+			.None => {}
+		}
+		BuildOggCrc32Table()
+	}
+}
 
 fun OggCrc32TableGet() -> OggCrc32Table {
-	if !(unsafe { oggCrc32Flag.IsDone() }) {
-		if unsafe { oggCrc32Flag.TryBegin() } {
-			let tbl: List[U32] = []
-			var i: I64 = 0
-			for i < 256 {
-				var c: U32 = i as U32 << 24u32
-				var bit: I64 = 0
-				for bit < 8 {
-					if c & 0x80000000u32 != 0u32 {
-						c = c << 1u32 ^ 0x04C11DB7u32
-					} else {
-						c = c << 1u32
-					}
-					bit += 1
-				}
-				tbl.Push(c)
-				i += 1
-			}
-			unsafe {
-				oggCrc32Cache = .Some(OggCrc32Table{ tbl: tbl })
-				oggCrc32Flag.Complete()
-			}
-		}
+	unsafe {
+		oggCrc32Slot.Get()
 	}
-	match unsafe { oggCrc32Cache } {
-		.Some(v) => v
-		.None => OggCrc32Table{ tbl: [] }
-	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Creates a fresh cold Ogg CRC slot for concurrent initialization tests.
+pub fun NewOggCrc32SlotForTest() -> ^OggCrc32Slot {
+	box OggCrc32Slot{ lock: sync.SpinLock.New(); cache: .None }
+}
+
+@When(BuildTarget.IS_TEST)
+/// Loads through a provided slot and verifies the table has 256 entries.
+pub fun OggCrc32CheckSlotForTest(slot: ^OggCrc32Slot) -> Bool {
+	slot.Get().tbl.Len() == 256
 }
 
 /// Computes the RFC 3533 OggS CRC-32 (non-reflected polynomial `0x04C11DB7`, init `0`, final XOR `0`).

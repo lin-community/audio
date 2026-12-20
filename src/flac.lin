@@ -54,38 +54,80 @@ struct FlacCrc8Table {
 	tbl: List[U8]
 }
 
-unsafe var flacCrc8Flag: sync.OnceFlag = sync.OnceFlag.New()
-unsafe var flacCrc8Cache: ?FlacCrc8Table = .None
+/// Shared lazy-init slot for the FLAC CRC-8 table (also testable in isolation).
+pub struct FlacCrc8Slot {
+	lock: sync.SpinLock
+	cache: ?FlacCrc8Table
+}
+
+unsafe var flacCrc8Slot: FlacCrc8Slot = FlacCrc8Slot{ lock: sync.SpinLock.New(); cache: .None }
+
+fun BuildFlacCrc8Table() -> FlacCrc8Table {
+	let tbl: List[U8] = []
+	var i: I64 = 0
+	for i < 256 {
+		var c: I64 = i
+		var bit: I64 = 0
+		for bit < 8 {
+			if c & 0x80 != 0 {
+				c = (c << 1 ^ FLAC_CRC8_POLY) & 0xFF
+			} else {
+				c = c << 1 & 0xFF
+			}
+			bit += 1
+		}
+		tbl.Push(c as U8)
+		i += 1
+	}
+	FlacCrc8Table{ tbl: tbl }
+}
+
+def FlacCrc8Slot {
+	fun Get(var self) -> FlacCrc8Table {
+		match self.cache {
+			.Some(v) => return v
+			.None => {}
+		}
+		if self.lock.TryLock() {
+			match self.cache {
+				.Some(v) => {
+					self.lock.Unlock()
+					return v
+				}
+				.None => {}
+			}
+			let built = BuildFlacCrc8Table()
+			self.cache = .Some(built)
+			self.lock.Unlock()
+			return built
+		}
+		// Another caller is building the table: never spin (cooperative coroutines could
+		// deadlock on the owner). Re-check the published cache; if still unavailable,
+		// compute an independent table for this caller so results are always complete.
+		match self.cache {
+			.Some(v) => return v
+			.None => {}
+		}
+		BuildFlacCrc8Table()
+	}
+}
 
 fun FlacCrc8TableGet() -> FlacCrc8Table {
-	if !(unsafe { flacCrc8Flag.IsDone() }) {
-		if unsafe { flacCrc8Flag.TryBegin() } {
-			let tbl: List[U8] = []
-			var i: I64 = 0
-			for i < 256 {
-				var c: I64 = i
-				var bit: I64 = 0
-				for bit < 8 {
-					if c & 0x80 != 0 {
-						c = (c << 1 ^ FLAC_CRC8_POLY) & 0xFF
-					} else {
-						c = c << 1 & 0xFF
-					}
-					bit += 1
-				}
-				tbl.Push(c as U8)
-				i += 1
-			}
-			unsafe {
-				flacCrc8Cache = .Some(FlacCrc8Table{ tbl: tbl })
-				flacCrc8Flag.Complete()
-			}
-		}
+	unsafe {
+		flacCrc8Slot.Get()
 	}
-	match unsafe { flacCrc8Cache } {
-		.Some(v) => v
-		.None => FlacCrc8Table{ tbl: [] }
-	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Creates a fresh cold FLAC CRC-8 slot for concurrent initialization tests.
+pub fun NewFlacCrc8SlotForTest() -> ^FlacCrc8Slot {
+	box FlacCrc8Slot{ lock: sync.SpinLock.New(); cache: .None }
+}
+
+@When(BuildTarget.IS_TEST)
+/// Loads through a provided slot and verifies the table has 256 entries.
+pub fun FlacCrc8CheckSlotForTest(slot: ^FlacCrc8Slot) -> Bool {
+	slot.Get().tbl.Len() == 256
 }
 
 /// Computes the FLAC frame header CRC-8 (polynomial `0x07`, MSB-first, init `0x00`)
@@ -105,38 +147,80 @@ struct FlacCrc16Table {
 	tbl: List[U16]
 }
 
-unsafe var flacCrc16Flag: sync.OnceFlag = sync.OnceFlag.New()
-unsafe var flacCrc16Cache: ?FlacCrc16Table = .None
+/// Shared lazy-init slot for the FLAC CRC-16 table (also testable in isolation).
+pub struct FlacCrc16Slot {
+	lock: sync.SpinLock
+	cache: ?FlacCrc16Table
+}
+
+unsafe var flacCrc16Slot: FlacCrc16Slot = FlacCrc16Slot{ lock: sync.SpinLock.New(); cache: .None }
+
+fun BuildFlacCrc16Table() -> FlacCrc16Table {
+	let tbl: List[U16] = []
+	var i: I64 = 0
+	for i < 256 {
+		var c: I64 = i << 8
+		var bit: I64 = 0
+		for bit < 8 {
+			if c & 0x8000 != 0 {
+				c = (c << 1 ^ FLAC_CRC16_POLY) & 0xFFFF
+			} else {
+				c = c << 1 & 0xFFFF
+			}
+			bit += 1
+		}
+		tbl.Push(c as U16)
+		i += 1
+	}
+	FlacCrc16Table{ tbl: tbl }
+}
+
+def FlacCrc16Slot {
+	fun Get(var self) -> FlacCrc16Table {
+		match self.cache {
+			.Some(v) => return v
+			.None => {}
+		}
+		if self.lock.TryLock() {
+			match self.cache {
+				.Some(v) => {
+					self.lock.Unlock()
+					return v
+				}
+				.None => {}
+			}
+			let built = BuildFlacCrc16Table()
+			self.cache = .Some(built)
+			self.lock.Unlock()
+			return built
+		}
+		// Another caller is building the table: never spin (cooperative coroutines could
+		// deadlock on the owner). Re-check the published cache; if still unavailable,
+		// compute an independent table for this caller so results are always complete.
+		match self.cache {
+			.Some(v) => return v
+			.None => {}
+		}
+		BuildFlacCrc16Table()
+	}
+}
 
 fun FlacCrc16TableGet() -> FlacCrc16Table {
-	if !(unsafe { flacCrc16Flag.IsDone() }) {
-		if unsafe { flacCrc16Flag.TryBegin() } {
-			let tbl: List[U16] = []
-			var i: I64 = 0
-			for i < 256 {
-				var c: I64 = i << 8
-				var bit: I64 = 0
-				for bit < 8 {
-					if c & 0x8000 != 0 {
-						c = (c << 1 ^ FLAC_CRC16_POLY) & 0xFFFF
-					} else {
-						c = c << 1 & 0xFFFF
-					}
-					bit += 1
-				}
-				tbl.Push(c as U16)
-				i += 1
-			}
-			unsafe {
-				flacCrc16Cache = .Some(FlacCrc16Table{ tbl: tbl })
-				flacCrc16Flag.Complete()
-			}
-		}
+	unsafe {
+		flacCrc16Slot.Get()
 	}
-	match unsafe { flacCrc16Cache } {
-		.Some(v) => v
-		.None => FlacCrc16Table{ tbl: [] }
-	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Creates a fresh cold FLAC CRC-16 slot for concurrent initialization tests.
+pub fun NewFlacCrc16SlotForTest() -> ^FlacCrc16Slot {
+	box FlacCrc16Slot{ lock: sync.SpinLock.New(); cache: .None }
+}
+
+@When(BuildTarget.IS_TEST)
+/// Loads through a provided slot and verifies the table has 256 entries.
+pub fun FlacCrc16CheckSlotForTest(slot: ^FlacCrc16Slot) -> Bool {
+	slot.Get().tbl.Len() == 256
 }
 
 /// Computes the FLAC frame footer CRC-16 (polynomial `0x8005`, MSB-first, init `0x0000`)
@@ -735,7 +819,6 @@ fun DecodeFlacResidual(var br: FlacBitReader, blockSize: I64, predOrder: I64) ->
 	let escapeCode = if codingMethod == 0 { 15 } else { 31 }
 
 	let partOrder = match br.ReadBits(4) {
-
 		.Ok(v) => v as I64
 		.Err(e) => return .Err(e)
 	}

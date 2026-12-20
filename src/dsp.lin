@@ -364,31 +364,75 @@ struct FftTwiddleTable {
 	sin: List[F64]
 }
 
-unsafe var fftTwiddleFlag: sync.OnceFlag = sync.OnceFlag.New()
-unsafe var fftTwiddleCache: ?FftTwiddleTable = .None
+/// Shared lazy-init slot for the FFT twiddle table (also testable in isolation).
+pub struct FftTwiddleSlot {
+	lock: sync.SpinLock
+	cache: ?FftTwiddleTable
+}
+
+unsafe var fftTwiddleSlot: FftTwiddleSlot = FftTwiddleSlot{ lock: sync.SpinLock.New(); cache: .None }
+
+/// Builds an independent FFT twiddle table (`4096`-point resolution).
+fun BuildFftTwiddleTable() -> FftTwiddleTable {
+	let cosTable: List[F64] = []
+	let sinTable: List[F64] = []
+	var k: I64 = 0
+	for k < FFT_TWIDDLE_HALF_SIZE {
+		let ang = math.TAU * k as F64 / FFT_TWIDDLE_TABLE_SIZE as F64
+		cosTable.Push(math.Cos(ang))
+		sinTable.Push(math.Sin(ang))
+		k += 1
+	}
+	FftTwiddleTable{ cos: cosTable; sin: sinTable }
+}
+
+def FftTwiddleSlot {
+	fun Get(var self) -> FftTwiddleTable {
+		match self.cache {
+			.Some(v) => return v
+			.None => {}
+		}
+		if self.lock.TryLock() {
+			match self.cache {
+				.Some(v) => {
+					self.lock.Unlock()
+					return v
+				}
+				.None => {}
+			}
+			let built = BuildFftTwiddleTable()
+			self.cache = .Some(built)
+			self.lock.Unlock()
+			return built
+		}
+		// Another caller is building the table: never spin (cooperative coroutines could
+		// deadlock on the owner). Re-check the published cache; if still unavailable,
+		// compute an independent table for this caller so results are always complete.
+		match self.cache {
+			.Some(v) => return v
+			.None => {}
+		}
+		BuildFftTwiddleTable()
+	}
+}
 
 fun FftTwiddle() -> FftTwiddleTable {
-	if !(unsafe { fftTwiddleFlag.IsDone() }) {
-		if unsafe { fftTwiddleFlag.TryBegin() } {
-			let cosTable: List[F64] = []
-			let sinTable: List[F64] = []
-			var k: I64 = 0
-			for k < FFT_TWIDDLE_HALF_SIZE {
-				let ang = math.TAU * k as F64 / FFT_TWIDDLE_TABLE_SIZE as F64
-				cosTable.Push(math.Cos(ang))
-				sinTable.Push(math.Sin(ang))
-				k += 1
-			}
-			unsafe {
-				fftTwiddleCache = .Some(FftTwiddleTable{ cos: cosTable; sin: sinTable })
-				fftTwiddleFlag.Complete()
-			}
-		}
+	unsafe {
+		fftTwiddleSlot.Get()
 	}
-	match unsafe { fftTwiddleCache } {
-		.Some(v) => v
-		.None => FftTwiddleTable{ cos: []; sin: [] }
-	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Creates a fresh cold twiddle slot for concurrent initialization tests.
+pub fun NewFftTwiddleSlotForTest() -> ^FftTwiddleSlot {
+	box FftTwiddleSlot{ lock: sync.SpinLock.New(); cache: .None }
+}
+
+@When(BuildTarget.IS_TEST)
+/// Loads through a provided slot and verifies the table has the expected size.
+pub fun FftTwiddleCheckSlotForTest(slot: ^FftTwiddleSlot) -> Bool {
+	let t = slot.Get()
+	t.cos.Len() == FFT_TWIDDLE_HALF_SIZE && t.sin.Len() == FFT_TWIDDLE_HALF_SIZE
 }
 
 /// Resamples `buf` to `targetSampleRate` using linear interpolation.
@@ -446,6 +490,24 @@ fun Sinc(x: F64) -> F64 {
 	math.Sin(px) / px
 }
 
+const MAX_SINC_TABLE_PHASES: I64 = 256
+const MAX_SINC_TABLE_ENTRIES: I64 = 65536
+
+fun GcdI64(a: I64, b: I64) -> I64 {
+	var x = a
+	var y = b
+	for y != 0 {
+		let r = x % y
+		x = y
+		y = r
+	}
+	if x < 0 {
+		-x
+	} else {
+		x
+	}
+}
+
 /// Resamples `buf` to `targetSampleRate` using a Hann-windowed sinc kernel with anti-aliasing cutoff.
 pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -> AudioBuffer ! AudioError {
 	if targetSampleRate <= 0 {
@@ -478,6 +540,84 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 	for ac < ch {
 		acc.Push(0.0)
 		ac += 1
+	}
+
+	// Rational-phase kernel table fast path. When the sample-rate ratio reduces to a
+	// small denominator (e.g. 2:1, 160:147), each output phase repeats exactly, so the
+	// Hann-windowed sinc weights are precomputed once per phase and reused for every
+	// frame instead of recomputing sin/cos for every tap.
+	let g = GcdI64(buf.sampleRate, targetSampleRate)
+	let numRate = buf.sampleRate / g
+	let denRate = targetSampleRate / g
+	let taps = hw * 2
+	if denRate <= MAX_SINC_TABLE_PHASES && taps * denRate <= MAX_SINC_TABLE_ENTRIES && dstFrames >= denRate {
+		let kernel: List[F64] = []
+		let invSums: List[F64] = []
+		var phaseIdx: I64 = 0
+		for phaseIdx < denRate {
+			let p = phaseIdx as F64 / denRate as F64
+			var weightSum = 0.0
+			var j: I64 = 0
+			for j < taps {
+				let offset = j - hw + 1
+				let d = p - offset as F64
+				let win = 0.5 * (1.0 + math.Cos(math.PI * d / hwF))
+				let w = cutoff * Sinc(d * cutoff) * win
+				kernel.Push(w)
+				weightSum += w
+				j += 1
+			}
+			invSums.Push(if math.Abs(weightSum) > 1e-12 { 1.0 / weightSum } else { 1.0 })
+			phaseIdx += 1
+		}
+
+		let wholeStep = numRate / denRate
+		let remStep = numRate % denRate
+		var centerFloor: I64 = 0
+		var phaseRem: I64 = 0
+		var df: I64 = 0
+		for df < dstFrames {
+			var c: I64 = 0
+			for c < ch {
+				acc[c] = 0.0
+				c += 1
+			}
+			let rowBase = phaseRem * taps
+			var j: I64 = 0
+			for j < taps {
+				let offset = j - hw + 1
+				let k = centerFloor + offset
+				let clampedK = if k < 0 {
+					0
+				} else if k > lastFrame {
+					lastFrame
+				} else {
+					k
+				}
+				let w = kernel[rowBase + j]
+				let base = clampedK * ch
+				var ci: I64 = 0
+				for ci < ch {
+					acc[ci] = acc[ci] + buf.samples[base + ci] * w
+					ci += 1
+				}
+				j += 1
+			}
+			let invW = invSums[phaseRem]
+			var ci: I64 = 0
+			for ci < ch {
+				out.Push(acc[ci] * invW)
+				ci += 1
+			}
+			centerFloor += wholeStep
+			phaseRem += remStep
+			if phaseRem >= denRate {
+				phaseRem -= denRate
+				centerFloor += 1
+			}
+			df += 1
+		}
+		return .Ok(AudioBuffer{ sampleRate: targetSampleRate; channels: ch; samples: out })
 	}
 
 	var center: F64 = 0.0
