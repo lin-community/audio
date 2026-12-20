@@ -5,7 +5,9 @@
 //! FIXED orders 0..4, LPC arbitrary order), RICE and RICE2 residual coding, and
 //! Independent / LeftSide / RightSide / MidSide channel decorrelation.
 
+import core.bits
 import core.math
+import core.sync
 
 /// FLAC stereo channel assignment mode for encoding.
 pub enum FlacStereoMode {
@@ -43,43 +45,109 @@ pub struct FlacStreamInfo {
 // RFC 9639 Checksums: CRC-8 (0x07), CRC-16 (0x8005), and RFC 1321 MD5
 // ----------------------------------------------------------------------------
 
+// FLAC CRC polynomials per RFC 9639 §9.3 / §9.4 and bit-widths.
+const FLAC_CRC8_POLY: I64 = 0x07
+const FLAC_CRC16_POLY: I64 = 0x8005
+const FLAC_UNARY_MAX_RUN: I64 = 1048576
+
+struct FlacCrc8Table {
+	tbl: List[U8]
+}
+
+unsafe var flacCrc8Flag: sync.OnceFlag = sync.OnceFlag.New()
+unsafe var flacCrc8Cache: ?FlacCrc8Table = .None
+
+fun FlacCrc8TableGet() -> FlacCrc8Table {
+	if !(unsafe { flacCrc8Flag.IsDone() }) {
+		if unsafe { flacCrc8Flag.TryBegin() } {
+			let tbl: List[U8] = []
+			var i: I64 = 0
+			for i < 256 {
+				var c: I64 = i
+				var bit: I64 = 0
+				for bit < 8 {
+					if c & 0x80 != 0 {
+						c = (c << 1 ^ FLAC_CRC8_POLY) & 0xFF
+					} else {
+						c = c << 1 & 0xFF
+					}
+					bit += 1
+				}
+				tbl.Push(c as U8)
+				i += 1
+			}
+			unsafe {
+				flacCrc8Cache = .Some(FlacCrc8Table{ tbl: tbl })
+				flacCrc8Flag.Complete()
+			}
+		}
+	}
+	match unsafe { flacCrc8Cache } {
+		.Some(v) => v
+		.None => FlacCrc8Table{ tbl: [] }
+	}
+}
+
 /// Computes the FLAC frame header CRC-8 (polynomial `0x07`, MSB-first, init `0x00`)
 /// over `data[start..endExclusive]`.
 pub fun FlacCrc8(data: List[U8], start: I64, endExclusive: I64) -> U8 {
-	var crc: I64 = 0
+	let tbl = FlacCrc8TableGet().tbl
+	var crc: U8 = 0u8
 	var i = start
 	for i < endExclusive {
-		crc = crc ^ data[i] as I64
-		var b: I64 = 0
-		for b < 8 {
-			if crc & 0x80 != 0 {
-				crc = (crc << 1 ^ 0x07) & 0xFF
-			} else {
-				crc = crc << 1 & 0xFF
-			}
-			b += 1
-		}
+		crc = tbl[(crc ^ data[i]) as I64 & 0xFF]
 		i += 1
 	}
-	crc as U8
+	crc
+}
+
+struct FlacCrc16Table {
+	tbl: List[U16]
+}
+
+unsafe var flacCrc16Flag: sync.OnceFlag = sync.OnceFlag.New()
+unsafe var flacCrc16Cache: ?FlacCrc16Table = .None
+
+fun FlacCrc16TableGet() -> FlacCrc16Table {
+	if !(unsafe { flacCrc16Flag.IsDone() }) {
+		if unsafe { flacCrc16Flag.TryBegin() } {
+			let tbl: List[U16] = []
+			var i: I64 = 0
+			for i < 256 {
+				var c: I64 = i << 8
+				var bit: I64 = 0
+				for bit < 8 {
+					if c & 0x8000 != 0 {
+						c = (c << 1 ^ FLAC_CRC16_POLY) & 0xFFFF
+					} else {
+						c = c << 1 & 0xFFFF
+					}
+					bit += 1
+				}
+				tbl.Push(c as U16)
+				i += 1
+			}
+			unsafe {
+				flacCrc16Cache = .Some(FlacCrc16Table{ tbl: tbl })
+				flacCrc16Flag.Complete()
+			}
+		}
+	}
+	match unsafe { flacCrc16Cache } {
+		.Some(v) => v
+		.None => FlacCrc16Table{ tbl: [] }
+	}
 }
 
 /// Computes the FLAC frame footer CRC-16 (polynomial `0x8005`, MSB-first, init `0x0000`)
 /// over `data[start..endExclusive]`.
 pub fun FlacCrc16(data: List[U8], start: I64, endExclusive: I64) -> U16 {
+	let tbl = FlacCrc16TableGet().tbl
 	var crc: I64 = 0
 	var i = start
 	for i < endExclusive {
-		crc = crc ^ data[i] as I64 << 8
-		var b: I64 = 0
-		for b < 8 {
-			if crc & 0x8000 != 0 {
-				crc = (crc << 1 ^ 0x8005) & 0xFFFF
-			} else {
-				crc = crc << 1 & 0xFFFF
-			}
-			b += 1
-		}
+		let idx = (crc >> 8 ^ data[i] as I64) & 0xFF
+		crc = crc << 8 & 0xFFFF ^ tbl[idx] as I64
 		i += 1
 	}
 	crc as U16
@@ -216,8 +284,11 @@ fun EqualMd5(a: List[U8], b: List[U8]) -> Bool {
 
 struct FlacBitReader {
 	data: List[U8]
+	// Prefetch cursor: index of the next byte to load into `bitBuf`.
 	bytePos: I64
-	bitPos: I64
+	// MSB-aligned remaining bit buffer (`bitsAvail` valid bits at the top).
+	bitBuf: U64
+	bitsAvail: I64
 }
 
 fun SignExtend(u: U64, bits: I64) -> I64 {
@@ -234,32 +305,57 @@ fun SignExtend(u: U64, bits: I64) -> I64 {
 
 def FlacBitReader {
 	fun HasMore(self) -> Bool {
-		self.bytePos < self.data.Len()
+		self.bitsAvail > 0 || self.bytePos < self.data.Len()
+	}
+
+	/// Absolute logical bit position already consumed from `data`.
+	fun LogicalBitPos(self) -> I64 {
+		self.bytePos * 8 - self.bitsAvail
+	}
+
+	/// Absolute logical byte position; call only when byte-aligned.
+	fun LogicalBytePos(self) -> I64 {
+		self.LogicalBitPos() / 8
+	}
+
+	/// Top up `bitBuf` toward 64 bits (at most 8 bytes per refill).
+	fun Refill(var self) {
+		for self.bitsAvail <= 56 && self.bytePos < self.data.Len() {
+			let shift = 56 - self.bitsAvail
+			self.bitBuf = self.bitBuf | self.data[self.bytePos] as U64 << shift as U64
+			self.bitsAvail += 8
+			self.bytePos += 1
+		}
+	}
+
+	fun ReadBitsSmall(var self, n: I64) -> U64 ! AudioError {
+		if n == 0 { return .Ok(0 as U64) }
+		if self.bitsAvail < n {
+			self.Refill()
+			if self.bitsAvail < n { return .Err(.UnexpectedEof("FLAC bitstream")) }
+		}
+		let shift = 64 - n
+		let v = self.bitBuf >> shift as U64
+		self.bitBuf = self.bitBuf << n as U64
+		self.bitsAvail -= n
+		.Ok(v)
 	}
 
 	fun ReadBits(var self, n: I64) -> U64 ! AudioError {
 		if n == 0 { return .Ok(0 as U64) }
 		if n < 0 || n > 64 { return .Err(.CorruptData("invalid bit read width: ${n}")) }
-		var rem = n
-		var acc: U64 = 0 as U64
-		for rem > 0 {
-			if self.bytePos >= self.data.Len() {
-				return .Err(.UnexpectedEof("FLAC bitstream"))
+		if n > 32 {
+			let hi = match self.ReadBitsSmall(n - 32) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
 			}
-			let avail = 8 - self.bitPos
-			let take = if rem < avail { rem } else { avail }
-			let shift = avail - take
-			let mask = ((1 << take) - 1) as I64
-			let chunk = self.data[self.bytePos] as I64 >> shift & mask
-			acc = acc << take as U64 | chunk as U64
-			self.bitPos += take
-			if self.bitPos == 8 {
-				self.bitPos = 0
-				self.bytePos += 1
+			let lo = match self.ReadBitsSmall(32) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
 			}
-			rem -= take
+			return .Ok(hi << 32u64 | lo)
 		}
-		.Ok(acc)
+		self.ReadBitsSmall(n)
 	}
 
 	fun ReadSignedBits(var self, n: I64) -> I64 ! AudioError {
@@ -273,33 +369,51 @@ def FlacBitReader {
 	fun ReadUnary(var self) -> I64 ! AudioError {
 		var count: I64 = 0
 		for true {
-			if self.bytePos >= self.data.Len() {
-				return .Err(.UnexpectedEof("FLAC unary code"))
+			if self.bitsAvail < 32 {
+				self.Refill()
 			}
-			let b = self.data[self.bytePos] as I64
-			let bit = b >> 7 - self.bitPos & 1
-			self.bitPos += 1
-			if self.bitPos == 8 {
-				self.bitPos = 0
-				self.bytePos += 1
+			if self.bitsAvail == 0 { return .Err(.UnexpectedEof("FLAC unary code")) }
+			let lz = bits.LeadingZeros64(self.bitBuf)
+			if lz >= self.bitsAvail {
+				count += self.bitsAvail
+				if count > FLAC_UNARY_MAX_RUN {
+					return .Err(.CorruptData("FLAC unary code exceeds limit"))
+				}
+				self.bitBuf = 0 as U64
+				self.bitsAvail = 0
+				continue
 			}
-			if bit == 1 { return .Ok(count) }
-			count += 1
-			if count > 1048576 {
+			count += lz
+			if count > FLAC_UNARY_MAX_RUN {
 				return .Err(.CorruptData("FLAC unary code exceeds limit"))
 			}
+			let consume = lz + 1
+			if consume >= 64 {
+				self.bitBuf = 0 as U64
+				self.bitsAvail = 0
+			} else {
+				self.bitBuf = self.bitBuf << consume as U64
+				self.bitsAvail -= consume
+			}
+			return .Ok(count)
 		}
 		.Ok(count)
 	}
 
 	fun ReadByte(var self) -> U8 ! AudioError {
-		if self.bitPos == 0 {
+		if self.bitsAvail == 0 {
 			if self.bytePos >= self.data.Len() { return .Err(.UnexpectedEof("FLAC byte")) }
 			let b = self.data[self.bytePos]
 			self.bytePos += 1
 			return .Ok(b)
 		}
-		let v = match self.ReadBits(8) {
+		if self.bitsAvail >= 8 {
+			let b = (self.bitBuf >> 56u64) as U8
+			self.bitBuf = self.bitBuf << 8u64
+			self.bitsAvail -= 8
+			return .Ok(b)
+		}
+		let v = match self.ReadBitsSmall(8) {
 			.Ok(x) => x
 			.Err(e) => return .Err(e)
 		}
@@ -307,9 +421,9 @@ def FlacBitReader {
 	}
 
 	fun AlignToByte(var self) -> Unit ! AudioError {
-		if self.bitPos != 0 {
-			let padBits = 8 - self.bitPos
-			let pad = match self.ReadBits(padBits) {
+		let padBits = self.bitsAvail & 7
+		if padBits != 0 {
+			let pad = match self.ReadBitsSmall(padBits) {
 				.Ok(v) => v
 				.Err(e) => return .Err(e)
 			}
@@ -855,12 +969,17 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 		.Err(e) => return .Err(e)
 	}
 	let info = metaPair.0
-	var br = FlacBitReader{ data: data; bytePos: metaPair.1; bitPos: 0 }
+	var br = FlacBitReader{
+		data: data
+		bytePos: metaPair.1
+		bitBuf: 0 as U64
+		bitsAvail: 0
+	}
 
 	let pcm: List[I64] = []
 
 	for br.HasMore() {
-		let frameStartByte = br.bytePos
+		let frameStartByte = br.LogicalBytePos()
 		let sync = match br.ReadBits(14) {
 			.Ok(v) => v as I64
 			.Err(e) => return .Err(e)
@@ -987,7 +1106,7 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 		}
 
 		// Verify header CRC-8
-		let crc8BytePos = br.bytePos
+		let crc8BytePos = br.LogicalBytePos()
 		let expectedCrc8 = match br.ReadByte() {
 			.Ok(v) => v
 			.Err(e) => return .Err(e)
@@ -1051,7 +1170,7 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
 		}
-		let crc16Pos = br.bytePos
+		let crc16Pos = br.LogicalBytePos()
 		let hiCrc = match br.ReadByte() {
 			.Ok(v) => v as I64
 			.Err(e) => return .Err(e)

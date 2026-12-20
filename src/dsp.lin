@@ -3,6 +3,7 @@
 //! FFT/IFFT, delay/echo, and soft-clipping / peak limiter.
 
 import core.math
+import core.sync
 
 // ----------------------------------------------------------------------------
 // Signal Generators
@@ -352,6 +353,44 @@ def BiquadFilter {
 // Resamplers (Linear & Windowed-Sinc)
 // ----------------------------------------------------------------------------
 
+// Radix-2 FFT twiddle table size; tables share a single `sync.OnceFlag` lazy init.
+const FFT_TWIDDLE_TABLE_SIZE: I64 = 4096
+const FFT_TWIDDLE_HALF_SIZE: I64 = 2048
+// Default half-window when callers pass an invalid ResampleSinc halfWindow.
+const RESAMPLE_SINC_DEFAULT_HALF_WINDOW: I64 = 8
+
+struct FftTwiddleTable {
+	cos: List[F64]
+	sin: List[F64]
+}
+
+unsafe var fftTwiddleFlag: sync.OnceFlag = sync.OnceFlag.New()
+unsafe var fftTwiddleCache: ?FftTwiddleTable = .None
+
+fun FftTwiddle() -> FftTwiddleTable {
+	if !(unsafe { fftTwiddleFlag.IsDone() }) {
+		if unsafe { fftTwiddleFlag.TryBegin() } {
+			let cosTable: List[F64] = []
+			let sinTable: List[F64] = []
+			var k: I64 = 0
+			for k < FFT_TWIDDLE_HALF_SIZE {
+				let ang = math.TAU * k as F64 / FFT_TWIDDLE_TABLE_SIZE as F64
+				cosTable.Push(math.Cos(ang))
+				sinTable.Push(math.Sin(ang))
+				k += 1
+			}
+			unsafe {
+				fftTwiddleCache = .Some(FftTwiddleTable{ cos: cosTable; sin: sinTable })
+				fftTwiddleFlag.Complete()
+			}
+		}
+	}
+	match unsafe { fftTwiddleCache } {
+		.Some(v) => v
+		.None => FftTwiddleTable{ cos: []; sin: [] }
+	}
+}
+
 /// Resamples `buf` to `targetSampleRate` using linear interpolation.
 pub fun ResampleLinear(buf: AudioBuffer, targetSampleRate: I64) -> AudioBuffer ! AudioError {
 	if targetSampleRate <= 0 {
@@ -373,27 +412,28 @@ pub fun ResampleLinear(buf: AudioBuffer, targetSampleRate: I64) -> AudioBuffer !
 	}
 
 	let ch = buf.channels
+	let lastFrame = srcFrames - 1
 	let out: List[F64] = []
+	var srcPos: F64 = 0.0
 	var df: I64 = 0
 	for df < dstFrames {
-		let srcPos = df as F64 * ratio
-		var idx0 = math.Floor(srcPos) as I64
+		var idx0 = srcPos as I64
 		let frac = srcPos - idx0 as F64
 		if idx0 >= srcFrames {
-			idx0 = srcFrames - 1
+			idx0 = lastFrame
 		}
-		var idx1 = idx0 + 1
-		if idx1 >= srcFrames {
-			idx1 = srcFrames - 1
-		}
+		let idx1 = if idx0 + 1 >= srcFrames { lastFrame } else { idx0 + 1 }
 
+		let base0 = idx0 * ch
+		let base1 = idx1 * ch
 		var c: I64 = 0
 		for c < ch {
-			let s0 = buf.samples[idx0 * ch + c]
-			let s1 = buf.samples[idx1 * ch + c]
+			let s0 = buf.samples[base0 + c]
+			let s1 = buf.samples[base1 + c]
 			out.Push(s0 + (s1 - s0) * frac)
 			c += 1
 		}
+		srcPos += ratio
 		df += 1
 	}
 
@@ -414,7 +454,7 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 	if buf.sampleRate <= 0 || buf.channels <= 0 {
 		return .Err(.InvalidParameter("source buffer has invalid sampleRate or channels"))
 	}
-	let hw = if halfWindow < 2 { 8 } else { halfWindow }
+	let hw = if halfWindow < 2 { RESAMPLE_SINC_DEFAULT_HALF_WINDOW } else { halfWindow }
 	let srcFrames = buf.FrameCount()
 	if srcFrames == 0 {
 		return .Ok(AudioBuffer{ sampleRate: targetSampleRate; channels: buf.channels; samples: [] })
@@ -430,19 +470,26 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 
 	let ch = buf.channels
 	let hwF = hw as F64
+	let lastFrame = srcFrames - 1
 	let out: List[F64] = []
+	// Reused per-frame per-channel accumulators (no per-frame allocation).
+	let acc: List[F64] = []
+	var ac: I64 = 0
+	for ac < ch {
+		acc.Push(0.0)
+		ac += 1
+	}
 
+	var center: F64 = 0.0
 	var df: I64 = 0
 	for df < dstFrames {
-		let center = df as F64 * ratio
 		let centerFloor = math.Floor(center) as I64
 		let startIdx = centerFloor - hw + 1
 		let endIdx = centerFloor + hw
 
-		let acc: List[F64] = []
 		var c: I64 = 0
 		for c < ch {
-			acc.Push(0.0)
+			acc[c] = 0.0
 			c += 1
 		}
 		var weightSum = 0.0
@@ -454,10 +501,17 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 				let win = 0.5 * (1.0 + math.Cos(math.PI * d / hwF))
 				let w = cutoff * Sinc(d * cutoff) * win
 				weightSum += w
-				let clampedK = math.ClampI64(k, 0, srcFrames - 1)
+				let clampedK = if k < 0 {
+					0
+				} else if k > lastFrame {
+					lastFrame
+				} else {
+					k
+				}
+				let base = clampedK * ch
 				var ci: I64 = 0
 				for ci < ch {
-					acc[ci] = acc[ci] + buf.samples[clampedK * ch + ci] * w
+					acc[ci] = acc[ci] + buf.samples[base + ci] * w
 					ci += 1
 				}
 			}
@@ -470,6 +524,7 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 			out.Push(acc[ci] * invW)
 			ci += 1
 		}
+		center += ratio
 		df += 1
 	}
 
@@ -503,6 +558,28 @@ fun IsPowerOfTwo(n: I64) -> Bool {
 	n > 0 && n & n - 1 == 0
 }
 
+fun FftCosineTable(n: I64) -> List[F64] {
+	if n <= FFT_TWIDDLE_TABLE_SIZE { return FftTwiddle().cos }
+	let table: List[F64] = []
+	var k: I64 = 0
+	for k < n / 2 {
+		table.Push(math.Cos(math.TAU * k as F64 / n as F64))
+		k += 1
+	}
+	table
+}
+
+fun FftSineTable(n: I64, cosTable: List[F64]) -> List[F64] {
+	if n <= FFT_TWIDDLE_TABLE_SIZE { return FftTwiddle().sin }
+	let table: List[F64] = []
+	var k: I64 = 0
+	for k < cosTable.Len() {
+		table.Push(math.Sin(math.TAU * k as F64 / n as F64))
+		k += 1
+	}
+	table
+}
+
 fun FftCore(input: List[Complex], inverse: Bool) -> List[Complex] ! AudioError {
 	let n = input.Len()
 	if !IsPowerOfTwo(n) {
@@ -534,36 +611,31 @@ fun FftCore(input: List[Complex], inverse: Bool) -> List[Complex] ! AudioError {
 		bi += 1
 	}
 
-	// Iterative Cooley-Tukey butterfly stages
+	// Iterative Cooley-Tukey butterfly stages using precomputed twiddle tables.
 	let sign = if inverse { 1.0 } else { -1.0 }
+	let cosTable = FftCosineTable(n)
+	let sinTable = FftSineTable(n, cosTable)
+	let tableSize = if n <= FFT_TWIDDLE_TABLE_SIZE { FFT_TWIDDLE_TABLE_SIZE } else { n }
 	var size: I64 = 2
 	for size <= n {
 		let half = size >> 1
-		let angleStep = sign * math.TAU / size as F64
-		let wStepRe = math.Cos(angleStep)
-		let wStepIm = math.Sin(angleStep)
-
+		let stride = tableSize / size
 		var start: I64 = 0
 		for start < n {
-			var wRe = 1.0
-			var wIm = 0.0
 			var k: I64 = 0
 			for k < half {
 				let evenIdx = start + k
 				let oddIdx = evenIdx + half
 				let even = buf[evenIdx]
 				let odd = buf[oddIdx]
+				let wRe = cosTable[k * stride]
+				let wIm = sign * sinTable[k * stride]
 
 				let tRe = wRe * odd.re - wIm * odd.im
 				let tIm = wRe * odd.im + wIm * odd.re
 
 				buf[evenIdx] = Complex{ re: even.re + tRe; im: even.im + tIm }
 				buf[oddIdx] = Complex{ re: even.re - tRe; im: even.im - tIm }
-
-				let nextWRe = wRe * wStepRe - wIm * wStepIm
-				let nextWIm = wRe * wStepIm + wIm * wStepRe
-				wRe = nextWRe
-				wIm = nextWIm
 				k += 1
 			}
 			start += size

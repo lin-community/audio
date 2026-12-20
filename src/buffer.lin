@@ -282,6 +282,26 @@ pub fun Concat(a: AudioBuffer, b: AudioBuffer) -> AudioBuffer ! AudioError {
 	.Ok(AudioBuffer{ sampleRate: a.sampleRate; channels: a.channels; samples: out })
 }
 
+/// Mixes `src` into `dst` in place with linear gain `gainSrc`.
+/// Both buffers must share sample rate and channel count; trailing samples of the longer buffer are left unchanged.
+pub fun MixInto(dst: AudioBuffer, src: AudioBuffer, gainSrc: F64) -> AudioBuffer ! AudioError {
+	if dst.sampleRate != src.sampleRate {
+		return .Err(.BufferMismatch("sample rate mismatch: ${dst.sampleRate} vs ${src.sampleRate}"))
+	}
+	if dst.channels != src.channels {
+		return .Err(.BufferMismatch("channel count mismatch: ${dst.channels} vs ${src.channels}"))
+	}
+	let n = dst.samples.Len()
+	let m = src.samples.Len()
+	let lim = if n < m { n } else { m }
+	var i: I64 = 0
+	for i < lim {
+		dst.samples[i] = dst.samples[i] + src.samples[i] * gainSrc
+		i += 1
+	}
+	.Ok(dst)
+}
+
 /// Mixes two compatible audio buffers with linear gains `gainA` and `gainB`.
 /// Shorter buffers are zero-padded to the length of the longer buffer.
 pub fun Mix(a: AudioBuffer, b: AudioBuffer, gainA: F64, gainB: F64) -> AudioBuffer ! AudioError {
@@ -293,14 +313,25 @@ pub fun Mix(a: AudioBuffer, b: AudioBuffer, gainA: F64, gainB: F64) -> AudioBuff
 	}
 	let lenA = a.samples.Len()
 	let lenB = b.samples.Len()
-	let total = math.MaxI64(lenA, lenB)
+	let overlap = if lenA < lenB { lenA } else { lenB }
 	let out: List[F64] = []
 	var i: I64 = 0
-	for i < total {
-		let sa = if i < lenA { a.samples[i] } else { 0.0 }
-		let sb = if i < lenB { b.samples[i] } else { 0.0 }
-		out.Push(sa * gainA + sb * gainB)
+	for i < overlap {
+		out.Push(a.samples[i] * gainA + b.samples[i] * gainB)
 		i += 1
+	}
+	if lenA > lenB {
+		var j: I64 = overlap
+		for j < lenA {
+			out.Push(a.samples[j] * gainA)
+			j += 1
+		}
+	} else if lenB > lenA {
+		var j: I64 = overlap
+		for j < lenB {
+			out.Push(b.samples[j] * gainB)
+			j += 1
+		}
 	}
 	.Ok(AudioBuffer{ sampleRate: a.sampleRate; channels: a.channels; samples: out })
 }

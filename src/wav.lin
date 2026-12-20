@@ -1,6 +1,20 @@
 //! Pure-Lin RIFF WAVE audio codec supporting PCM 8/16/24/32-bit and IEEE 754 32-bit float.
 
 import core.math
+import core.mem
+
+// IEEE 754 binary64 bit-cast helpers for 64-bit float WAV samples.
+fun WavF64ToBits(v: F64) -> U64 {
+	unsafe {
+		mem.BitCast[U64, F64](v)
+	}
+}
+
+fun WavF64FromBits(bits: U64) -> F64 {
+	unsafe {
+		mem.BitCast[F64, U64](bits)
+	}
+}
 
 /// RIFF WAVE format tag for linear integer PCM.
 pub const WAV_FORMAT_PCM: I64 = 1
@@ -179,6 +193,18 @@ pub fun InspectWav(data: List[U8]) -> WavInfo ! AudioError {
 				if chunkSize < 40 {
 					return .Err(.InvalidHeader("WAVE_FORMAT_EXTENSIBLE fmt chunk shorter than 40 bytes"))
 				}
+				let cbSize = ReadLeU16(data, payloadStart + 16)
+				if cbSize < 22 {
+					return .Err(.InvalidHeader("WAVE_FORMAT_EXTENSIBLE cbSize must be at least 22, got ${cbSize}"))
+				}
+				let validBits = ReadLeU16(data, payloadStart + 18)
+				if validBits > bitsPerSample {
+					return .Err(.InvalidHeader("WAVE_FORMAT_EXTENSIBLE validBits ${validBits} exceeds container bits ${bitsPerSample}"))
+				}
+				// Validate the standard KSDATAFORMAT_SUBTYPE GUID tail (offset 28..39 in fmt payload: {0000-0010-8000-00AA00389B71}).
+				if data[payloadStart + 28] != 0x00 as U8 || data[payloadStart + 29] != 0x00 as U8 || data[payloadStart + 30] != 0x10 as U8 || data[payloadStart + 31] != 0x00 as U8 || data[payloadStart + 32] != 0x80 as U8 || data[payloadStart + 33] != 0x00 as U8 || data[payloadStart + 34] != 0x00 as U8 || data[payloadStart + 35] != 0xAA as U8 || data[payloadStart + 36] != 0x00 as U8 || data[payloadStart + 37] != 0x38 as U8 || data[payloadStart + 38] != 0x9B as U8 || data[payloadStart + 39] != 0x71 as U8 {
+					return .Err(.UnsupportedFormat("unsupported WAVE_FORMAT_EXTENSIBLE subformat GUID"))
+				}
 				formatTag = ReadLeU16(data, payloadStart + 24)
 			}
 			hasFmt = true
@@ -209,7 +235,7 @@ pub fun InspectWav(data: List[U8]) -> WavInfo ! AudioError {
 			return .Err(.UnsupportedFormat("unsupported PCM bit depth: ${bitsPerSample}"))
 		}
 	} else if formatTag == WAV_FORMAT_IEEE_FLOAT {
-		if bitsPerSample != 32 {
+		if bitsPerSample != 32 && bitsPerSample != 64 {
 			return .Err(.UnsupportedFormat("unsupported IEEE float bit depth: ${bitsPerSample}"))
 		}
 	} else {
@@ -290,6 +316,14 @@ pub fun DecodeWav(data: List[U8]) -> AudioBuffer ! AudioError {
 			let bits = ReadLeU32(data, off)
 			samples.Push(DecodeF32Bits(bits))
 			off += 4
+			i += 1
+		}
+	} else if info.formatTag == WAV_FORMAT_IEEE_FLOAT && info.bitsPerSample == 64 {
+		var i: I64 = 0
+		for i < totalSamples {
+			let bits = ReadLeU64(data, off)
+			samples.Push(WavF64FromBits(bits))
+			off += 8
 			i += 1
 		}
 	} else {
@@ -435,6 +469,23 @@ pub fun EncodeWav32Float(buf: AudioBuffer) -> List[U8] ! AudioError {
 	var i: I64 = 0
 	for i < buf.samples.Len() {
 		PushLeU32(out, EncodeF32Bits(buf.samples[i]))
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Encodes `buf` as an IEEE 754 64-bit floating-point RIFF WAVE file (`formatTag = 3`).
+pub fun EncodeWav64Float(buf: AudioBuffer) -> List[U8] ! AudioError {
+	match ValidateEncodeWav(buf) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	let dataSize = buf.samples.Len() * 8
+	let out: List[U8] = []
+	WriteWavHeader(out, WAV_FORMAT_IEEE_FLOAT, buf.channels, buf.sampleRate, 64, dataSize)
+	var i: I64 = 0
+	for i < buf.samples.Len() {
+		PushLeU64(out, WavF64ToBits(buf.samples[i]))
 		i += 1
 	}
 	.Ok(out)
