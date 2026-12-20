@@ -84,10 +84,10 @@ fun BuildFlacCrc8Table() -> FlacCrc8Table {
 
 def FlacCrc8Slot {
 	fun Get(var self) -> FlacCrc8Table {
-		match self.cache {
-			.Some(v) => return v
-			.None => {}
-		}
+		// Every cache read and write happens while holding the spin lock so publication
+		// is properly synchronized. If the lock is contended, do not spin (cooperative
+		// coroutines could deadlock on the owner) and do not read the cache unlocked:
+		// instead build an independent table for this caller.
 		if self.lock.TryLock() {
 			match self.cache {
 				.Some(v) => {
@@ -100,13 +100,6 @@ def FlacCrc8Slot {
 			self.cache = .Some(built)
 			self.lock.Unlock()
 			return built
-		}
-		// Another caller is building the table: never spin (cooperative coroutines could
-		// deadlock on the owner). Re-check the published cache; if still unavailable,
-		// compute an independent table for this caller so results are always complete.
-		match self.cache {
-			.Some(v) => return v
-			.None => {}
 		}
 		BuildFlacCrc8Table()
 	}
@@ -128,6 +121,18 @@ pub fun NewFlacCrc8SlotForTest() -> ^FlacCrc8Slot {
 /// Loads through a provided slot and verifies the table has 256 entries.
 pub fun FlacCrc8CheckSlotForTest(slot: ^FlacCrc8Slot) -> Bool {
 	slot.Get().tbl.Len() == 256
+}
+
+@When(BuildTarget.IS_TEST)
+/// Acquires the slot lock for contention/fallback tests.
+pub fun FlacCrc8TryLockSlotForTest(slot: ^FlacCrc8Slot) -> Bool {
+	slot.lock.TryLock()
+}
+
+@When(BuildTarget.IS_TEST)
+/// Releases the slot lock acquired via `FlacCrc8TryLockSlotForTest`.
+pub fun FlacCrc8UnlockSlotForTest(slot: ^FlacCrc8Slot) {
+	slot.lock.Unlock()
 }
 
 /// Computes the FLAC frame header CRC-8 (polynomial `0x07`, MSB-first, init `0x00`)
@@ -177,10 +182,10 @@ fun BuildFlacCrc16Table() -> FlacCrc16Table {
 
 def FlacCrc16Slot {
 	fun Get(var self) -> FlacCrc16Table {
-		match self.cache {
-			.Some(v) => return v
-			.None => {}
-		}
+		// Every cache read and write happens while holding the spin lock so publication
+		// is properly synchronized. If the lock is contended, do not spin (cooperative
+		// coroutines could deadlock on the owner) and do not read the cache unlocked:
+		// instead build an independent table for this caller.
 		if self.lock.TryLock() {
 			match self.cache {
 				.Some(v) => {
@@ -193,13 +198,6 @@ def FlacCrc16Slot {
 			self.cache = .Some(built)
 			self.lock.Unlock()
 			return built
-		}
-		// Another caller is building the table: never spin (cooperative coroutines could
-		// deadlock on the owner). Re-check the published cache; if still unavailable,
-		// compute an independent table for this caller so results are always complete.
-		match self.cache {
-			.Some(v) => return v
-			.None => {}
 		}
 		BuildFlacCrc16Table()
 	}
@@ -221,6 +219,18 @@ pub fun NewFlacCrc16SlotForTest() -> ^FlacCrc16Slot {
 /// Loads through a provided slot and verifies the table has 256 entries.
 pub fun FlacCrc16CheckSlotForTest(slot: ^FlacCrc16Slot) -> Bool {
 	slot.Get().tbl.Len() == 256
+}
+
+@When(BuildTarget.IS_TEST)
+/// Acquires the slot lock for contention/fallback tests.
+pub fun FlacCrc16TryLockSlotForTest(slot: ^FlacCrc16Slot) -> Bool {
+	slot.lock.TryLock()
+}
+
+@When(BuildTarget.IS_TEST)
+/// Releases the slot lock acquired via `FlacCrc16TryLockSlotForTest`.
+pub fun FlacCrc16UnlockSlotForTest(slot: ^FlacCrc16Slot) {
+	slot.lock.Unlock()
 }
 
 /// Computes the FLAC frame footer CRC-16 (polynomial `0x8005`, MSB-first, init `0x0000`)

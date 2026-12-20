@@ -51,10 +51,10 @@ fun BuildOggCrc32Table() -> OggCrc32Table {
 
 def OggCrc32Slot {
 	fun Get(var self) -> OggCrc32Table {
-		match self.cache {
-			.Some(v) => return v
-			.None => {}
-		}
+		// Every cache read and write happens while holding the spin lock so publication
+		// is properly synchronized. If the lock is contended, do not spin (cooperative
+		// coroutines could deadlock on the owner) and do not read the cache unlocked:
+		// instead build an independent table for this caller.
 		if self.lock.TryLock() {
 			match self.cache {
 				.Some(v) => {
@@ -67,13 +67,6 @@ def OggCrc32Slot {
 			self.cache = .Some(built)
 			self.lock.Unlock()
 			return built
-		}
-		// Another caller is building the table: never spin (cooperative coroutines could
-		// deadlock on the owner). Re-check the published cache; if still unavailable,
-		// compute an independent table for this caller so results are always complete.
-		match self.cache {
-			.Some(v) => return v
-			.None => {}
 		}
 		BuildOggCrc32Table()
 	}
@@ -95,6 +88,18 @@ pub fun NewOggCrc32SlotForTest() -> ^OggCrc32Slot {
 /// Loads through a provided slot and verifies the table has 256 entries.
 pub fun OggCrc32CheckSlotForTest(slot: ^OggCrc32Slot) -> Bool {
 	slot.Get().tbl.Len() == 256
+}
+
+@When(BuildTarget.IS_TEST)
+/// Acquires the slot lock for contention/fallback tests.
+pub fun OggCrc32TryLockSlotForTest(slot: ^OggCrc32Slot) -> Bool {
+	slot.lock.TryLock()
+}
+
+@When(BuildTarget.IS_TEST)
+/// Releases the slot lock acquired via `OggCrc32TryLockSlotForTest`.
+pub fun OggCrc32UnlockSlotForTest(slot: ^OggCrc32Slot) {
+	slot.lock.Unlock()
 }
 
 /// Computes the RFC 3533 OggS CRC-32 (non-reflected polynomial `0x04C11DB7`, init `0`, final XOR `0`).
@@ -192,16 +197,8 @@ fun AppendOggPageTo(out: List[U8], page: OggPage) -> Unit ! AudioError {
 	PushLeU32(out, 0 as U32)
 	out.Push(page.segmentTable.Len() as U8)
 
-	var i: I64 = 0
-	for i < page.segmentTable.Len() {
-		out.Push(page.segmentTable[i])
-		i += 1
-	}
-	var j: I64 = 0
-	for j < page.body.Len() {
-		out.Push(page.body[j])
-		j += 1
-	}
+	AppendOggByteRange(out, page.segmentTable, 0, page.segmentTable.Len())
+	AppendOggByteRange(out, page.body, 0, page.body.Len())
 
 	let crc = OggCrc32Range(out, pageStart, out.Len(), crcPos)
 	out[crcPos] = (crc & 0xFF as U32) as U8
@@ -209,6 +206,17 @@ fun AppendOggPageTo(out: List[U8], page: OggPage) -> Unit ! AudioError {
 	out[crcPos + 2] = (crc >> 16 as U32 & 0xFF as U32) as U8
 	out[crcPos + 3] = (crc >> 24 as U32 & 0xFF as U32) as U8
 	.Ok(.())
+}
+
+// WORKAROUND(lin): ISSUE-019 — `List[T]` exposes no reserve/preallocation or bulk append
+// API, so dynamic byte copies stay direct indexed loops instead of std.mem.Copy. Keep
+// all Ogg byte-range copies going through this helper so the limitation is centralized.
+fun AppendOggByteRange(dst: List[U8], src: List[U8], start: I64, endExclusive: I64) {
+	var i = start
+	for i < endExclusive {
+		dst.Push(src[i])
+		i += 1
+	}
 }
 
 /// Decodes a single RFC 3533 `OggPage` starting at byte `offset`, returning `(page, nextOffset)`.
@@ -237,12 +245,11 @@ pub fun DecodeOggPageAt(data: List[U8], offset: I64) -> struct(OggPage, I64) ! A
 	}
 
 	let segTable: List[U8] = []
+	AppendOggByteRange(segTable, data, segStart, bodyStart)
 	var bodyLen: I64 = 0
 	var s: I64 = 0
-	for s < numSegments {
-		let l = data[segStart + s]
-		segTable.Push(l)
-		bodyLen += l as I64
+	for s < segTable.Len() {
+		bodyLen += segTable[s] as I64
 		s += 1
 	}
 
@@ -255,11 +262,7 @@ pub fun DecodeOggPageAt(data: List[U8], offset: I64) -> struct(OggPage, I64) ! A
 	}
 
 	let body: List[U8] = []
-	var bi = bodyStart
-	for bi < pageEnd {
-		body.Push(data[bi])
-		bi += 1
-	}
+	AppendOggByteRange(body, data, bodyStart, pageEnd)
 
 	let page = OggPage{
 		version: version
@@ -274,6 +277,32 @@ pub fun DecodeOggPageAt(data: List[U8], offset: I64) -> struct(OggPage, I64) ! A
 	.Ok(.(page, pageEnd))
 }
 
+/// Validates RFC 3533 logical-bitstream page continuity across decoded pages.
+///
+/// All pages of a single logical bitstream carry the same serial number, and the
+/// 32-bit page sequence number increments by exactly one per page (wrapping
+/// `0xFFFFFFFF -> 0`). Duplicate, out-of-order, gap, or mixed-serial pages are
+/// rejected so packet reassembly cannot silently concatenate unrelated streams.
+fun ValidateOggPageSequence(pages: List[OggPage]) -> Unit ! AudioError {
+	if pages.Len() == 0 { return .Ok(.()) }
+	let serial = pages[0].serialNumber
+	var expected = pages[0].sequenceNumber
+	var i: I64 = 1
+	for i < pages.Len() {
+		let page = pages[i]
+		if page.serialNumber != serial {
+			return .Err(.CorruptData("Ogg page serial number mismatch at page ${i}: expected 0x" + HexU32(serial) + ", got 0x" + HexU32(page.serialNumber)))
+		}
+		let next = if expected == 0xFFFFFFFF as U32 { 0 as U32 } else { expected + 1 as U32 }
+		if page.sequenceNumber != next {
+			return .Err(.CorruptData("Ogg page sequence number out of order at page ${i}: expected 0x" + HexU32(next) + ", got 0x" + HexU32(page.sequenceNumber)))
+		}
+		expected = page.sequenceNumber
+		i += 1
+	}
+	.Ok(.())
+}
+
 /// Decodes all consecutive RFC 3533 `OggPage`s in `data`.
 pub fun DecodeOggPages(data: List[U8]) -> List[OggPage] ! AudioError {
 	let pages: List[OggPage] = []
@@ -285,6 +314,10 @@ pub fun DecodeOggPages(data: List[U8]) -> List[OggPage] ! AudioError {
 		}
 		pages.Push(pair.0)
 		pos = pair.1
+	}
+	match ValidateOggPageSequence(pages) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
 	}
 	.Ok(pages)
 }
@@ -342,6 +375,10 @@ pub fun DecodeOggPacketStream(data: List[U8]) -> OggPacketStream ! AudioError {
 		.Err(e) => return .Err(e)
 	}
 	if pages.Len() == 0 { return .Ok(NewOggPacketStream(0 as U32)) }
+	match ValidateOggPageSequence(pages) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
 
 	let serial = pages[0].serialNumber
 	let packets: List[OggPacket] = []
@@ -378,11 +415,7 @@ pub fun DecodeOggPacketStream(data: List[U8]) -> OggPacketStream ! AudioError {
 				inPacket = true
 				packetStartedOnBos = page.IsBos() && packets.Len() == 0
 			}
-			var bi: I64 = 0
-			for bi < segLen {
-				curBuf.Push(page.body[bodyOff + bi])
-				bi += 1
-			}
+			AppendOggByteRange(curBuf, page.body, bodyOff, bodyOff + segLen)
 			bodyOff += segLen
 
 			if segLen < 255 {
@@ -478,11 +511,7 @@ def OggPacketStream {
 				self.pendingContinued = true
 			}
 			self.pendingSegments.Push(255 as U8)
-			var bi: I64 = 0
-			for bi < 255 {
-				self.pendingBody.Push(payload[off + bi])
-				bi += 1
-			}
+			AppendOggByteRange(self.pendingBody, payload, off, off + 255)
 			off += 255
 			fi += 1
 		}
@@ -493,11 +522,7 @@ def OggPacketStream {
 			self.pendingContinued = true
 		}
 		self.pendingSegments.Push(rem as U8)
-		var ri: I64 = 0
-		for ri < rem {
-			self.pendingBody.Push(payload[off + ri])
-			ri += 1
-		}
+		AppendOggByteRange(self.pendingBody, payload, off, off + rem)
 
 		self.pendingGranule = granulePosition
 		self.pendingHasCompleted = true

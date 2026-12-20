@@ -14,12 +14,14 @@ Zero external dependencies, zero FFI (`[pure]`), and cross-target compatible (`n
   - Supports 8-bit unsigned PCM, 16/24/32-bit signed little-endian PCM, IEEE 754 32-bit and 64-bit float (`formatTag = 3`), and validated `WAVE_FORMAT_EXTENSIBLE` (cbSize, validBits, standard subformat GUID).
   - Safely skips unknown chunks (`LIST`, `INFO`, `JUNK`, `fact`, etc.) with strict bounds and RIFF word-alignment validation, matching Python stdlib `wave` bit-for-bit, and rejects unsupported format tags/bit depths explicitly.
 - **RFC 9639 FLAC Lossless Codec (`src/flac.lin`)**:
-  - Table-driven CRC-8 (`0x07`), CRC-16 (`0x8005`), and RFC 1321 MD5 audio signature (`FlacCrc8`, `FlacCrc16`, `FlacMd5`), lazily initialized with `core.sync.OnceFlag`.
+  - Table-driven CRC-8 (`0x07`), CRC-16 (`0x8005`), and RFC 1321 MD5 audio signature (`FlacCrc8`, `FlacCrc16`, `FlacMd5`), using race-safe `SpinLock.TryLock` lazy table slots with a non-blocking independent-build fallback.
   - **Decoder (`InspectFlac`, `DecodeFlac`)**: `fLaC` magic, `STREAMINFO` + metadata block skipping, frame header sync (`0x3FFE`), UTF-8 coded frame/sample numbers, Independent/LeftSide/RightSide/MidSide channel decorrelation, all 4 subframe types (`CONSTANT`, `VERBATIM`, `FIXED` orders 0..4, `LPC` arbitrary order with quantized coefficients and shift, wasted bits), `RICE` & `RICE2` (including escaped partitions), and strict CRC-8 / CRC-16 / MD5 verification. Uses a 64-bit MSB-first prefetched bit reader with leading-zero unary decoding.
   - **Encoder (`EncodeFlac`, `EncodeFlacWithOptions`)**: emits RFC 9639 compliant FLAC files with valid MD5, `CONSTANT` / `FIXED` (0..4) / `VERBATIM` subframes, adaptive `RICE`/`RICE2` partition coding, stereo decorrelation (`Auto` / `Independent` / `MidSide` / `LeftSide` / `RightSide`), and CRC-8/CRC-16 checksums.
 - **RFC 3533 Ogg Container (`src/ogg.lin`)**:
-  - Exact non-reflected OggS CRC-32 (`0x04C11DB7`) with a lazily built 256-entry lookup table, `OggPage` encoder/decoder (`EncodeOggPage`, `DecodeOggPageAt`, `DecodeOggPages`) with BOS/EOS/CONTINUED flags, granule positions, segment lacing, and CRC verification.
+  - Exact non-reflected OggS CRC-32 (`0x04C11DB7`) with a race-safe lazily built 256-entry lookup table, `OggPage` encoder/decoder (`EncodeOggPage`, `DecodeOggPageAt`, `DecodeOggPages`) with BOS/EOS/CONTINUED flags, granule positions, segment lacing, and CRC verification.
+  - `DecodeOggPages` / `DecodeOggPacketStream` validate single-logical-bitstream serial continuity and RFC 3533 page sequence ordering (increment by one, 32-bit wrap `0xFFFFFFFF -> 0`), rejecting mixed serials, duplicates, gaps, and out-of-order pages.
   - `OggPacketStream` (`NewOggPacketStream`, `DecodeOggPacketStream`) for multi-page packet framing and reassembly (including `>255B` and `>65025B` packets spanning multiple pages) and single-buffer page encoding.
+  - Ogg byte-range copies use centralized direct indexed loops because std `List[T]` currently lacks reserve/bulk-append APIs (`LIN_ISSUES.md` ISSUE-019); the codec remains pure-Lin with no FFI.
 - **DSP Pipeline (`src/dsp.lin`)**:
   - Waveform generators: `Sine`, `Square`, `Sawtooth`, `Triangle`, `WhiteNoise`, `Sweep`.
   - Envelope: `AdsrEnvelope` (`NewAdsr`, `ApplyAdsr`).

@@ -353,7 +353,7 @@ def BiquadFilter {
 // Resamplers (Linear & Windowed-Sinc)
 // ----------------------------------------------------------------------------
 
-// Radix-2 FFT twiddle table size; tables share a single `sync.OnceFlag` lazy init.
+// Radix-2 FFT twiddle table size; shared table uses a SpinLock-guarded lazy cache.
 const FFT_TWIDDLE_TABLE_SIZE: I64 = 4096
 const FFT_TWIDDLE_HALF_SIZE: I64 = 2048
 // Default half-window when callers pass an invalid ResampleSinc halfWindow.
@@ -388,10 +388,10 @@ fun BuildFftTwiddleTable() -> FftTwiddleTable {
 
 def FftTwiddleSlot {
 	fun Get(var self) -> FftTwiddleTable {
-		match self.cache {
-			.Some(v) => return v
-			.None => {}
-		}
+		// Every cache read and write happens while holding the spin lock so publication
+		// is properly synchronized. If the lock is contended, do not spin (cooperative
+		// coroutines could deadlock on the owner) and do not read the cache unlocked:
+		// instead build an independent table for this caller.
 		if self.lock.TryLock() {
 			match self.cache {
 				.Some(v) => {
@@ -404,13 +404,6 @@ def FftTwiddleSlot {
 			self.cache = .Some(built)
 			self.lock.Unlock()
 			return built
-		}
-		// Another caller is building the table: never spin (cooperative coroutines could
-		// deadlock on the owner). Re-check the published cache; if still unavailable,
-		// compute an independent table for this caller so results are always complete.
-		match self.cache {
-			.Some(v) => return v
-			.None => {}
 		}
 		BuildFftTwiddleTable()
 	}
@@ -433,6 +426,18 @@ pub fun NewFftTwiddleSlotForTest() -> ^FftTwiddleSlot {
 pub fun FftTwiddleCheckSlotForTest(slot: ^FftTwiddleSlot) -> Bool {
 	let t = slot.Get()
 	t.cos.Len() == FFT_TWIDDLE_HALF_SIZE && t.sin.Len() == FFT_TWIDDLE_HALF_SIZE
+}
+
+@When(BuildTarget.IS_TEST)
+/// Acquires the slot lock for contention/fallback tests.
+pub fun FftTwiddleTryLockSlotForTest(slot: ^FftTwiddleSlot) -> Bool {
+	slot.lock.TryLock()
+}
+
+@When(BuildTarget.IS_TEST)
+/// Releases the slot lock acquired via `FftTwiddleTryLockSlotForTest`.
+pub fun FftTwiddleUnlockSlotForTest(slot: ^FftTwiddleSlot) {
+	slot.lock.Unlock()
 }
 
 /// Resamples `buf` to `targetSampleRate` using linear interpolation.
