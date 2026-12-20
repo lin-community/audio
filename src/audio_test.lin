@@ -882,6 +882,145 @@ fun TestOggMultiPagePacketStream(t: ^testing.Test) {
 	t.Equal(count, 6)
 }
 
+fun AppendTestOggPage(wire: List[U8], serial: U32, seq: U32, flags: U8, body: List[U8]) {
+	let segs: List[U8] = [body.Len() as U8]
+	let page = OggPage{
+		version: 0 as U8
+		headerType: flags
+		granulePosition: 0
+		serialNumber: serial
+		sequenceNumber: seq
+		crcChecksum: 0 as U32
+		segmentTable: segs
+		body: body
+	}
+	match EncodeOggPage(page) {
+		.Ok(encoded) => {
+			var i: I64 = 0
+			for i < encoded.Len() {
+				wire.Push(encoded[i])
+				i += 1
+			}
+		}
+		.Err(_) => {}
+	}
+}
+
+@Test
+fun TestOggPageSequenceSerialValidation(t: ^testing.Test) {
+	let serial = 0x11223344 as U32
+	let otherSerial = 0x55667788 as U32
+
+	// Valid multi-page stream: same serial, sequence 0,1,2, BOS/EOS flags.
+	let valid: List[U8] = []
+	AppendTestOggPage(valid, serial, 0 as U32, OGG_FLAG_BOS, BytesFromAscii("one"))
+	AppendTestOggPage(valid, serial, 1 as U32, 0 as U8, BytesFromAscii("two"))
+	AppendTestOggPage(valid, serial, 2 as U32, OGG_FLAG_EOS, BytesFromAscii("three"))
+	let validPages = match DecodeOggPages(valid) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(validPages.Len(), 3)
+	let validReader = match DecodeOggPacketStream(valid) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let validPkts = validReader.Packets()
+	t.Equal(validPkts.Len(), 3)
+	t.Assert(EqualByteLists(validPkts[0].data, BytesFromAscii("one")), "seq page 0 payload")
+	t.Assert(EqualByteLists(validPkts[1].data, BytesFromAscii("two")), "seq page 1 payload")
+	t.Assert(EqualByteLists(validPkts[2].data, BytesFromAscii("three")), "seq page 2 payload")
+	t.Assert(validPkts[0].bos, "first packet BOS")
+	t.Assert(validPkts[2].eos, "last packet EOS")
+
+	// Single-page backward compatibility: no predecessor sequence constraint; non-zero
+	// initial sequence is accepted by RFC 3533 (sequence numbers are per-stream relative).
+	let solo: List[U8] = []
+	AppendTestOggPage(solo, serial, 42 as U32, OGG_FLAG_BOS | OGG_FLAG_EOS, BytesFromAscii("solo"))
+	let soloPages = match DecodeOggPages(solo) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(soloPages.Len(), 1)
+	t.Equal(soloPages[0].sequenceNumber, 42 as U32)
+	let soloReader = match DecodeOggPacketStream(solo) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(soloReader.Packets().Len(), 1)
+
+	// Duplicate sequence number rejected during page decode and reassembly.
+	let dup: List[U8] = []
+	AppendTestOggPage(dup, serial, 0 as U32, OGG_FLAG_BOS, BytesFromAscii("a"))
+	AppendTestOggPage(dup, serial, 0 as U32, OGG_FLAG_EOS, BytesFromAscii("b"))
+	AssertAudioErr(t, DecodeOggPages(dup), "Ogg duplicate page sequence")
+	AssertAudioErr(t, DecodeOggPacketStream(dup), "Ogg duplicate page sequence reassembly")
+
+	// Gap in page sequence (0 -> 2) indicates page loss and is rejected.
+	let gap: List[U8] = []
+	AppendTestOggPage(gap, serial, 0 as U32, OGG_FLAG_BOS, BytesFromAscii("a"))
+	AppendTestOggPage(gap, serial, 2 as U32, OGG_FLAG_EOS, BytesFromAscii("c"))
+	AssertAudioErr(t, DecodeOggPages(gap), "Ogg page sequence gap")
+	AssertAudioErr(t, DecodeOggPacketStream(gap), "Ogg page sequence gap reassembly")
+
+	// Out-of-order sequence number is rejected.
+	let ooo: List[U8] = []
+	AppendTestOggPage(ooo, serial, 1 as U32, OGG_FLAG_BOS, BytesFromAscii("a"))
+	AppendTestOggPage(ooo, serial, 0 as U32, OGG_FLAG_EOS, BytesFromAscii("b"))
+	AssertAudioErr(t, DecodeOggPages(ooo), "Ogg out-of-order page sequence")
+
+	// 32-bit sequence wrap ...FE, ...FF, 0 is valid per RFC 3533.
+	let wrap: List[U8] = []
+	AppendTestOggPage(wrap, serial, 0xFFFFFFFE as U32, OGG_FLAG_BOS, BytesFromAscii("a"))
+	AppendTestOggPage(wrap, serial, 0xFFFFFFFF as U32, 0 as U8, BytesFromAscii("b"))
+	AppendTestOggPage(wrap, serial, 0 as U32, OGG_FLAG_EOS, BytesFromAscii("c"))
+	let wrapPages = match DecodeOggPages(wrap) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(wrapPages.Len(), 3)
+	let wrapReader = match DecodeOggPacketStream(wrap) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(wrapReader.Packets().Len(), 3)
+
+	// Wrap must be exact: ...FF -> 1 is a gap, and ...FF -> ...FF is a duplicate.
+	let badWrapGap: List[U8] = []
+	AppendTestOggPage(badWrapGap, serial, 0xFFFFFFFF as U32, OGG_FLAG_BOS, BytesFromAscii("a"))
+	AppendTestOggPage(badWrapGap, serial, 1 as U32, OGG_FLAG_EOS, BytesFromAscii("b"))
+	AssertAudioErr(t, DecodeOggPages(badWrapGap), "Ogg invalid sequence after wrap")
+	let badWrapDup: List[U8] = []
+	AppendTestOggPage(badWrapDup, serial, 0xFFFFFFFF as U32, OGG_FLAG_BOS, BytesFromAscii("a"))
+	AppendTestOggPage(badWrapDup, serial, 0xFFFFFFFF as U32, OGG_FLAG_EOS, BytesFromAscii("b"))
+	AssertAudioErr(t, DecodeOggPages(badWrapDup), "Ogg duplicate page sequence across wrap")
+
+	// Mixed serial numbers must not be concatenated into one logical stream.
+	let mixedSerial: List[U8] = []
+	AppendTestOggPage(mixedSerial, serial, 0 as U32, OGG_FLAG_BOS, BytesFromAscii("a"))
+	AppendTestOggPage(mixedSerial, otherSerial, 1 as U32, OGG_FLAG_EOS, BytesFromAscii("b"))
+	AssertAudioErr(t, DecodeOggPages(mixedSerial), "Ogg serial number mismatch")
+	AssertAudioErr(t, DecodeOggPacketStream(mixedSerial), "Ogg serial number mismatch reassembly")
+}
+
 // ============================================================================
 // 5. DSP Pipeline Tests (Generators, ADSR, FFT/IFFT, Biquad, Resampler, FX)
 // ============================================================================

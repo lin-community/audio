@@ -85,3 +85,161 @@ fun TestLazyTablesConcurrentInitialization(t: ^testing.Test) {
 	t.Equal(FlacCrc16(check, 0, check.Len()), 0xFEE8 as U16)
 	t.Equal(OggCrc32(check), 0x89A1897F as U32)
 }
+
+@Test
+fun TestLazyTablesContendedFallbackNonBlocking(t: ^testing.Test) {
+	let fftSlot = NewFftTwiddleSlotForTest()
+	let oggSlot = NewOggCrc32SlotForTest()
+	let crc8Slot = NewFlacCrc8SlotForTest()
+	let crc16Slot = NewFlacCrc16SlotForTest()
+
+	t.Assert(FftTwiddleTryLockSlotForTest(fftSlot), "acquire fft slot lock")
+	t.Assert(OggCrc32TryLockSlotForTest(oggSlot), "acquire ogg slot lock")
+	t.Assert(FlacCrc8TryLockSlotForTest(crc8Slot), "acquire crc8 slot lock")
+	t.Assert(FlacCrc16TryLockSlotForTest(crc16Slot), "acquire crc16 slot lock")
+
+	// The caller already owns each lock, so Get must take its non-blocking
+	// independent-build fallback instead of spinning or reading the cache unlocked.
+	if !FftTwiddleCheckSlotForTest(fftSlot) {
+		t.Fail("FFT fallback table malformed")
+	}
+	if !OggCrc32CheckSlotForTest(oggSlot) {
+		t.Fail("Ogg CRC fallback table malformed")
+	}
+	if !FlacCrc8CheckSlotForTest(crc8Slot) {
+		t.Fail("FLAC CRC-8 fallback table malformed")
+	}
+	if !FlacCrc16CheckSlotForTest(crc16Slot) {
+		t.Fail("FLAC CRC-16 fallback table malformed")
+	}
+
+	FftTwiddleUnlockSlotForTest(fftSlot)
+	OggCrc32UnlockSlotForTest(oggSlot)
+	FlacCrc8UnlockSlotForTest(crc8Slot)
+	FlacCrc16UnlockSlotForTest(crc16Slot)
+}
+
+@Test
+fun TestLazyTablesConcurrentColdHotStress(t: ^testing.Test) {
+	let check: List[U8] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+	let goldenOgg = OggCrc32(check)
+	let golden8 = FlacCrc8(check, 0, check.Len())
+	let golden16 = FlacCrc16(check, 0, check.Len())
+
+	// Shared hot slots are exercised alongside freshly allocated cold slots each round.
+	let hotFft = NewFftTwiddleSlotForTest()
+	let hotOgg = NewOggCrc32SlotForTest()
+	let hotCrc8 = NewFlacCrc8SlotForTest()
+	let hotCrc16 = NewFlacCrc16SlotForTest()
+	t.Assert(FftTwiddleCheckSlotForTest(hotFft), "warm fft slot")
+	t.Assert(OggCrc32CheckSlotForTest(hotOgg), "warm ogg slot")
+	t.Assert(FlacCrc8CheckSlotForTest(hotCrc8), "warm crc8 slot")
+	t.Assert(FlacCrc16CheckSlotForTest(hotCrc16), "warm crc16 slot")
+
+	let rounds: I64 = 4
+	let workers: I64 = 10
+	let iterations: I64 = 8
+	var round: I64 = 0
+	for round < rounds {
+		let coldFft = NewFftTwiddleSlotForTest()
+		let coldOgg = NewOggCrc32SlotForTest()
+		let coldCrc8 = NewFlacCrc8SlotForTest()
+		let coldCrc16 = NewFlacCrc16SlotForTest()
+
+		let tasks: List[Task[I64]] = []
+		var i: I64 = 0
+		for i < workers {
+			let cF = coldFft
+			let cO = coldOgg
+			let c8 = coldCrc8
+			let c16 = coldCrc16
+			let hF = hotFft
+			let hO = hotOgg
+			let h8 = hotCrc8
+			let h16 = hotCrc16
+			let workerId = i
+			tasks.Push(spawn {
+				if workerId == 0 {
+					time.SleepMillis(1)
+				}
+				let amp = (workerId % 4 + 1) as F64
+				var ok = true
+				var iter: I64 = 0
+				for iter < iterations {
+					if !FftTwiddleCheckSlotForTest(cF) {
+						ok = false
+					}
+					if !FftTwiddleCheckSlotForTest(hF) {
+						ok = false
+					}
+					if !OggCrc32CheckSlotForTest(cO) {
+						ok = false
+					}
+					if !OggCrc32CheckSlotForTest(hO) {
+						ok = false
+					}
+					if !FlacCrc8CheckSlotForTest(c8) {
+						ok = false
+					}
+					if !FlacCrc8CheckSlotForTest(h8) {
+						ok = false
+					}
+					if !FlacCrc16CheckSlotForTest(c16) {
+						ok = false
+					}
+					if !FlacCrc16CheckSlotForTest(h16) {
+						ok = false
+					}
+
+					if OggCrc32(check) != goldenOgg {
+						ok = false
+					}
+					if FlacCrc8(check, 0, check.Len()) != golden8 {
+						ok = false
+					}
+					if FlacCrc16(check, 0, check.Len()) != golden16 {
+						ok = false
+					}
+
+					let input: List[Complex] = []
+					var k: I64 = 0
+					for k < 32 {
+						input.Push(Complex{ re: amp; im: 0.0 })
+						k += 1
+					}
+					match Fft(input) {
+						.Ok(spec) => {
+							let dc = spec[0].re
+							if spec.Len() != 32 || dc < 32.0 * amp - 1e-9 || dc > 32.0 * amp + 1e-9 {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+					iter += 1
+				}
+				if ok {
+					1
+				} else {
+					0
+				}
+			})
+
+			i += 1
+		}
+		var passed: I64 = 0
+		for tk in tasks {
+			passed += tk.Join()
+		}
+		t.Equal(passed, workers)
+		round += 1
+	}
+
+	// Cached tables remain deterministic after the concurrent cold/hot churn.
+	t.Equal(OggCrc32(check), goldenOgg)
+	t.Equal(FlacCrc8(check, 0, check.Len()), golden8)
+	t.Equal(FlacCrc16(check, 0, check.Len()), golden16)
+	t.Assert(FftTwiddleCheckSlotForTest(hotFft), "hot fft slot still valid")
+}
