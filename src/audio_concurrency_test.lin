@@ -2,6 +2,7 @@
 
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
 
+import core.math
 import std.testing
 import std.time
 
@@ -242,4 +243,208 @@ fun TestLazyTablesConcurrentColdHotStress(t: ^testing.Test) {
 	t.Equal(FlacCrc8(check, 0, check.Len()), golden8)
 	t.Equal(FlacCrc16(check, 0, check.Len()), golden16)
 	t.Assert(FftTwiddleCheckSlotForTest(hotFft), "hot fft slot still valid")
+}
+
+@Test
+fun TestAtomicGlobalCacheContendedFallback(t: ^testing.Test) {
+	// Exercise the actual production atomic CompareExchange cache paths, not the
+	// legacy per-slot test helpers. While this thread owns each production atomic
+	// lock, the CAS must fail and every consumer must take the independent-build
+	// fallback without spinning or observing an unpublished cache.
+	let check: List[U8] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+	let input: List[Complex] = []
+	var k: I64 = 0
+	for k < 64 {
+		input.Push(Complex{ re: 1.0; im: 0.0 })
+		k += 1
+	}
+
+	let fftLocked = FftTwiddleTryLockGlobalForTest()
+	let oggLocked = OggCrc32TryLockGlobalForTest()
+	let crc8Locked = FlacCrc8TryLockGlobalForTest()
+	let crc16Locked = FlacCrc16TryLockGlobalForTest()
+
+	var fallbackOk = true
+	if !fftLocked || !oggLocked || !crc8Locked || !crc16Locked {
+		fallbackOk = false
+	}
+
+	if fftLocked {
+		match Fft(input) {
+			.Ok(spec) => {
+				if spec.Len() != 64 {
+					fallbackOk = false
+				}
+				if math.Abs(spec[0].re - 64.0) > 1e-9 || math.Abs(spec[0].im) > 1e-9 {
+					fallbackOk = false
+				}
+			}
+			.Err(_) => {
+				fallbackOk = false
+			}
+		}
+	}
+	if oggLocked {
+		if OggCrc32(check) != 0x89A1897F as U32 {
+			fallbackOk = false
+		}
+	}
+	if crc8Locked {
+		if FlacCrc8(check, 0, check.Len()) != 0xF4 as U8 {
+			fallbackOk = false
+		}
+	}
+	if crc16Locked {
+		if FlacCrc16(check, 0, check.Len()) != 0xFEE8 as U16 {
+			fallbackOk = false
+		}
+	}
+
+	if fftLocked {
+		FftTwiddleUnlockGlobalForTest()
+	}
+	if oggLocked {
+		OggCrc32UnlockGlobalForTest()
+	}
+	if crc8Locked {
+		FlacCrc8UnlockGlobalForTest()
+	}
+	if crc16Locked {
+		FlacCrc16UnlockGlobalForTest()
+	}
+
+	t.Assert(fftLocked && oggLocked && crc8Locked && crc16Locked, "acquire production global atomic cache locks")
+	t.Assert(fallbackOk, "contended production atomic cache fallback produced correct results")
+
+	// After releasing the lock, the next callers must publish and reuse the
+	// production global caches through the CompareExchange path.
+	t.Assert(FftTwiddleResetGlobalCacheForTest(), "reset FFT global cache")
+	t.Assert(OggCrc32ResetGlobalCacheForTest(), "reset Ogg global cache")
+	t.Assert(FlacCrc8ResetGlobalCacheForTest(), "reset FLAC CRC-8 global cache")
+	t.Assert(FlacCrc16ResetGlobalCacheForTest(), "reset FLAC CRC-16 global cache")
+	match Fft(input) {
+		.Ok(spec) => {
+			t.Equal(spec.Len(), 64)
+			t.Assert(math.Abs(spec[0].re - 64.0) <= 1e-9, "published FFT global cache DC")
+		}
+		.Err(_) => t.Fail("published FFT global cache call failed")
+	}
+	t.Equal(OggCrc32(check), 0x89A1897F as U32)
+	t.Equal(FlacCrc8(check, 0, check.Len()), 0xF4 as U8)
+	t.Equal(FlacCrc16(check, 0, check.Len()), 0xFEE8 as U16)
+	t.Assert(FftTwiddleGlobalCacheReadyForTest(), "FFT global cache published")
+	t.Assert(OggCrc32GlobalCacheReadyForTest(), "Ogg global cache published")
+	t.Assert(FlacCrc8GlobalCacheReadyForTest(), "FLAC CRC-8 global cache published")
+	t.Assert(FlacCrc16GlobalCacheReadyForTest(), "FLAC CRC-16 global cache published")
+}
+
+@Test
+fun TestAtomicGlobalCacheColdConcurrentInitialization(t: ^testing.Test) {
+	let check: List[U8] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+	let goldenOgg = OggCrc32(check)
+	let golden8 = FlacCrc8(check, 0, check.Len())
+	let golden16 = FlacCrc16(check, 0, check.Len())
+
+	let input: List[Complex] = []
+	var k: I64 = 0
+	for k < 32 {
+		input.Push(Complex{ re: (k + 1) as F64 * 0.5; im: 0.0 })
+		k += 1
+	}
+	let goldenSpec = match Fft(input) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	let rounds: I64 = 3
+	let workers: I64 = 16
+	let iterations: I64 = 4
+	var round: I64 = 0
+	for round < rounds {
+		t.Assert(FftTwiddleResetGlobalCacheForTest(), "reset FFT global cache before round")
+		t.Assert(OggCrc32ResetGlobalCacheForTest(), "reset Ogg global cache before round")
+		t.Assert(FlacCrc8ResetGlobalCacheForTest(), "reset FLAC CRC-8 global cache before round")
+		t.Assert(FlacCrc16ResetGlobalCacheForTest(), "reset FLAC CRC-16 global cache before round")
+
+		let tasks: List[Task[I64]] = []
+		var i: I64 = 0
+		for i < workers {
+			let workerId = i
+			tasks.Push(spawn {
+				time.SleepMillis(2)
+				var ok = true
+				var iter: I64 = 0
+				for iter < iterations {
+					if OggCrc32(check) != goldenOgg {
+						ok = false
+					}
+					if FlacCrc8(check, 0, check.Len()) != golden8 {
+						ok = false
+					}
+					if FlacCrc16(check, 0, check.Len()) != golden16 {
+						ok = false
+					}
+					match Fft(input) {
+						.Ok(spec) => {
+							if spec.Len() != goldenSpec.Len() {
+								ok = false
+							} else {
+								var b: I64 = 0
+								for b < spec.Len() {
+									if math.Abs(spec[b].re - goldenSpec[b].re) > 1e-9 || math.Abs(spec[b].im - goldenSpec[b].im) > 1e-9 {
+										ok = false
+									}
+									b += 1
+								}
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+					if workerId == workers - 1 && iter == 0 {
+						// Keep all workers in the cold-start window slightly longer.
+						time.SleepMillis(1)
+					}
+					iter += 1
+				}
+				if ok {
+					1
+				} else {
+					0
+				}
+			})
+			i += 1
+		}
+		var passed: I64 = 0
+		for tk in tasks {
+			passed += tk.Join()
+		}
+		t.Equal(passed, workers)
+		t.Assert(FftTwiddleGlobalCacheReadyForTest(), "FFT global cache published after concurrent cold init")
+		t.Assert(OggCrc32GlobalCacheReadyForTest(), "Ogg global cache published after concurrent cold init")
+		t.Assert(FlacCrc8GlobalCacheReadyForTest(), "FLAC CRC-8 global cache published after concurrent cold init")
+		t.Assert(FlacCrc16GlobalCacheReadyForTest(), "FLAC CRC-16 global cache published after concurrent cold init")
+		round += 1
+	}
+
+	// Cached production tables stay deterministic after repeated cold races.
+	t.Equal(OggCrc32(check), goldenOgg)
+	t.Equal(FlacCrc8(check, 0, check.Len()), golden8)
+	t.Equal(FlacCrc16(check, 0, check.Len()), golden16)
+	match Fft(input) {
+		.Ok(spec) => {
+			t.Equal(spec.Len(), goldenSpec.Len())
+			var b: I64 = 0
+			for b < spec.Len() {
+				t.Assert(math.Abs(spec[b].re - goldenSpec[b].re) <= 1e-9, "final FFT real bin ${b}")
+				t.Assert(math.Abs(spec[b].im - goldenSpec[b].im) <= 1e-9, "final FFT imag bin ${b}")
+				b += 1
+			}
+		}
+		.Err(_) => t.Fail("final FFT call failed")
+	}
 }

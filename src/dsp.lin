@@ -2,6 +2,7 @@
 //! biquad IIR filters, linear & windowed-sinc resamplers, radix-2 Cooley-Tukey
 //! FFT/IFFT, delay/echo, and soft-clipping / peak limiter.
 
+import core.atomic
 import core.math
 import core.sync
 
@@ -353,7 +354,7 @@ def BiquadFilter {
 // Resamplers (Linear & Windowed-Sinc)
 // ----------------------------------------------------------------------------
 
-// Radix-2 FFT twiddle table size; shared table uses a SpinLock-guarded lazy cache.
+// Radix-2 FFT twiddle table size; shared table uses an atomic-compare-exchange lazy cache.
 const FFT_TWIDDLE_TABLE_SIZE: I64 = 4096
 const FFT_TWIDDLE_HALF_SIZE: I64 = 2048
 // Default half-window when callers pass an invalid ResampleSinc halfWindow.
@@ -370,7 +371,10 @@ pub struct FftTwiddleSlot {
 	cache: ?FftTwiddleTable
 }
 
-unsafe var fftTwiddleSlot: FftTwiddleSlot = FftTwiddleSlot{ lock: sync.SpinLock.New(); cache: .None }
+// ISSUE-025 workaround: keep the production cache lock/cache as separate literal-initialized
+// globals so they also initialize when `audio` is imported as a dependency package.
+unsafe var fftTwiddleGlobalLock: atomic.Bool = atomic.Bool.New(false)
+unsafe var fftTwiddleGlobalCache: ?FftTwiddleTable = .None
 
 /// Builds an independent FFT twiddle table (`4096`-point resolution).
 fun BuildFftTwiddleTable() -> FftTwiddleTable {
@@ -411,7 +415,59 @@ def FftTwiddleSlot {
 
 fun FftTwiddle() -> FftTwiddleTable {
 	unsafe {
-		fftTwiddleSlot.Get()
+		if fftTwiddleGlobalLock.CompareExchange(false, true) {
+			let cached = fftTwiddleGlobalCache
+			if let .Some(v) = cached {
+				fftTwiddleGlobalLock.Store(false)
+				return v
+			}
+			let built = BuildFftTwiddleTable()
+			fftTwiddleGlobalCache = .Some(built)
+			fftTwiddleGlobalLock.Store(false)
+			return built
+		}
+	}
+	BuildFftTwiddleTable()
+}
+
+@When(BuildTarget.IS_TEST)
+/// Acquires the production FFT cache lock for atomic contended-fallback tests.
+pub fun FftTwiddleTryLockGlobalForTest() -> Bool {
+	unsafe {
+		fftTwiddleGlobalLock.CompareExchange(false, true)
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Releases the production FFT cache lock acquired by `FftTwiddleTryLockGlobalForTest`.
+pub fun FftTwiddleUnlockGlobalForTest() {
+	unsafe {
+		fftTwiddleGlobalLock.Store(false)
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Clears the production FFT cache under its atomic lock to create a cold state.
+pub fun FftTwiddleResetGlobalCacheForTest() -> Bool {
+	unsafe {
+		if !fftTwiddleGlobalLock.CompareExchange(false, true) { return false }
+		fftTwiddleGlobalCache = .None
+		fftTwiddleGlobalLock.Store(false)
+		true
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Reports whether the production FFT cache published a table.
+pub fun FftTwiddleGlobalCacheReadyForTest() -> Bool {
+	unsafe {
+		if !fftTwiddleGlobalLock.CompareExchange(false, true) { return false }
+		let ready = match fftTwiddleGlobalCache {
+			.Some(_) => true
+			.None => false
+		}
+		fftTwiddleGlobalLock.Store(false)
+		ready
 	}
 }
 

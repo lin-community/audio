@@ -5,6 +5,7 @@
 //! FIXED orders 0..4, LPC arbitrary order), RICE and RICE2 residual coding, and
 //! Independent / LeftSide / RightSide / MidSide channel decorrelation.
 
+import core.atomic
 import core.bits
 import core.math
 import core.sync
@@ -60,7 +61,9 @@ pub struct FlacCrc8Slot {
 	cache: ?FlacCrc8Table
 }
 
-unsafe var flacCrc8Slot: FlacCrc8Slot = FlacCrc8Slot{ lock: sync.SpinLock.New(); cache: .None }
+// ISSUE-025 workaround: separate literal-initialized globals for dependency-safe lazy init.
+unsafe var flacCrc8GlobalLock: atomic.Bool = atomic.Bool.New(false)
+unsafe var flacCrc8GlobalCache: ?FlacCrc8Table = .None
 
 fun BuildFlacCrc8Table() -> FlacCrc8Table {
 	let tbl: List[U8] = []
@@ -107,7 +110,59 @@ def FlacCrc8Slot {
 
 fun FlacCrc8TableGet() -> FlacCrc8Table {
 	unsafe {
-		flacCrc8Slot.Get()
+		if flacCrc8GlobalLock.CompareExchange(false, true) {
+			let cached = flacCrc8GlobalCache
+			if let .Some(v) = cached {
+				flacCrc8GlobalLock.Store(false)
+				return v
+			}
+			let built = BuildFlacCrc8Table()
+			flacCrc8GlobalCache = .Some(built)
+			flacCrc8GlobalLock.Store(false)
+			return built
+		}
+	}
+	BuildFlacCrc8Table()
+}
+
+@When(BuildTarget.IS_TEST)
+/// Acquires the production FLAC CRC-8 cache lock for atomic contended-fallback tests.
+pub fun FlacCrc8TryLockGlobalForTest() -> Bool {
+	unsafe {
+		flacCrc8GlobalLock.CompareExchange(false, true)
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Releases the production FLAC CRC-8 cache lock acquired by `FlacCrc8TryLockGlobalForTest`.
+pub fun FlacCrc8UnlockGlobalForTest() {
+	unsafe {
+		flacCrc8GlobalLock.Store(false)
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Clears the production FLAC CRC-8 cache under its atomic lock to create a cold state.
+pub fun FlacCrc8ResetGlobalCacheForTest() -> Bool {
+	unsafe {
+		if !flacCrc8GlobalLock.CompareExchange(false, true) { return false }
+		flacCrc8GlobalCache = .None
+		flacCrc8GlobalLock.Store(false)
+		true
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Reports whether the production FLAC CRC-8 cache published a table.
+pub fun FlacCrc8GlobalCacheReadyForTest() -> Bool {
+	unsafe {
+		if !flacCrc8GlobalLock.CompareExchange(false, true) { return false }
+		let ready = match flacCrc8GlobalCache {
+			.Some(_) => true
+			.None => false
+		}
+		flacCrc8GlobalLock.Store(false)
+		ready
 	}
 }
 
@@ -158,7 +213,9 @@ pub struct FlacCrc16Slot {
 	cache: ?FlacCrc16Table
 }
 
-unsafe var flacCrc16Slot: FlacCrc16Slot = FlacCrc16Slot{ lock: sync.SpinLock.New(); cache: .None }
+// ISSUE-025 workaround: separate literal-initialized globals for dependency-safe lazy init.
+unsafe var flacCrc16GlobalLock: atomic.Bool = atomic.Bool.New(false)
+unsafe var flacCrc16GlobalCache: ?FlacCrc16Table = .None
 
 fun BuildFlacCrc16Table() -> FlacCrc16Table {
 	let tbl: List[U16] = []
@@ -205,7 +262,59 @@ def FlacCrc16Slot {
 
 fun FlacCrc16TableGet() -> FlacCrc16Table {
 	unsafe {
-		flacCrc16Slot.Get()
+		if flacCrc16GlobalLock.CompareExchange(false, true) {
+			let cached = flacCrc16GlobalCache
+			if let .Some(v) = cached {
+				flacCrc16GlobalLock.Store(false)
+				return v
+			}
+			let built = BuildFlacCrc16Table()
+			flacCrc16GlobalCache = .Some(built)
+			flacCrc16GlobalLock.Store(false)
+			return built
+		}
+	}
+	BuildFlacCrc16Table()
+}
+
+@When(BuildTarget.IS_TEST)
+/// Acquires the production FLAC CRC-16 cache lock for atomic contended-fallback tests.
+pub fun FlacCrc16TryLockGlobalForTest() -> Bool {
+	unsafe {
+		flacCrc16GlobalLock.CompareExchange(false, true)
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Releases the production FLAC CRC-16 cache lock acquired by `FlacCrc16TryLockGlobalForTest`.
+pub fun FlacCrc16UnlockGlobalForTest() {
+	unsafe {
+		flacCrc16GlobalLock.Store(false)
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Clears the production FLAC CRC-16 cache under its atomic lock to create a cold state.
+pub fun FlacCrc16ResetGlobalCacheForTest() -> Bool {
+	unsafe {
+		if !flacCrc16GlobalLock.CompareExchange(false, true) { return false }
+		flacCrc16GlobalCache = .None
+		flacCrc16GlobalLock.Store(false)
+		true
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Reports whether the production FLAC CRC-16 cache published a table.
+pub fun FlacCrc16GlobalCacheReadyForTest() -> Bool {
+	unsafe {
+		if !flacCrc16GlobalLock.CompareExchange(false, true) { return false }
+		let ready = match flacCrc16GlobalCache {
+			.Some(_) => true
+			.None => false
+		}
+		flacCrc16GlobalLock.Store(false)
+		ready
 	}
 }
 

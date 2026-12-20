@@ -1,5 +1,6 @@
 //! Pure-Lin RFC 3533 Ogg container codec (OggS pages, non-reflected CRC-32, and multi-page packet streams).
 
+import core.atomic
 import core.sync
 
 // RFC 3533 Ogg page header field sizes in bytes.
@@ -27,7 +28,9 @@ pub struct OggCrc32Slot {
 	cache: ?OggCrc32Table
 }
 
-unsafe var oggCrc32Slot: OggCrc32Slot = OggCrc32Slot{ lock: sync.SpinLock.New(); cache: .None }
+// ISSUE-025 workaround: separate literal-initialized globals for dependency-safe lazy init.
+unsafe var oggCrc32GlobalLock: atomic.Bool = atomic.Bool.New(false)
+unsafe var oggCrc32GlobalCache: ?OggCrc32Table = .None
 
 fun BuildOggCrc32Table() -> OggCrc32Table {
 	let tbl: List[U32] = []
@@ -74,7 +77,59 @@ def OggCrc32Slot {
 
 fun OggCrc32TableGet() -> OggCrc32Table {
 	unsafe {
-		oggCrc32Slot.Get()
+		if oggCrc32GlobalLock.CompareExchange(false, true) {
+			let cached = oggCrc32GlobalCache
+			if let .Some(v) = cached {
+				oggCrc32GlobalLock.Store(false)
+				return v
+			}
+			let built = BuildOggCrc32Table()
+			oggCrc32GlobalCache = .Some(built)
+			oggCrc32GlobalLock.Store(false)
+			return built
+		}
+	}
+	BuildOggCrc32Table()
+}
+
+@When(BuildTarget.IS_TEST)
+/// Acquires the production Ogg CRC-32 cache lock for atomic contended-fallback tests.
+pub fun OggCrc32TryLockGlobalForTest() -> Bool {
+	unsafe {
+		oggCrc32GlobalLock.CompareExchange(false, true)
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Releases the production Ogg CRC-32 cache lock acquired by `OggCrc32TryLockGlobalForTest`.
+pub fun OggCrc32UnlockGlobalForTest() {
+	unsafe {
+		oggCrc32GlobalLock.Store(false)
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Clears the production Ogg CRC-32 cache under its atomic lock to create a cold state.
+pub fun OggCrc32ResetGlobalCacheForTest() -> Bool {
+	unsafe {
+		if !oggCrc32GlobalLock.CompareExchange(false, true) { return false }
+		oggCrc32GlobalCache = .None
+		oggCrc32GlobalLock.Store(false)
+		true
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Reports whether the production Ogg CRC-32 cache published a table.
+pub fun OggCrc32GlobalCacheReadyForTest() -> Bool {
+	unsafe {
+		if !oggCrc32GlobalLock.CompareExchange(false, true) { return false }
+		let ready = match oggCrc32GlobalCache {
+			.Some(_) => true
+			.None => false
+		}
+		oggCrc32GlobalLock.Store(false)
+		ready
 	}
 }
 
