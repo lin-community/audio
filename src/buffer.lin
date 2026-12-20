@@ -2,6 +2,9 @@
 
 import core.math
 
+// WORKAROUND(lin): ISSUE-019 — `List[T]` exposes no reserve/WithCapacity/bulk-append
+// API, so dynamically sized PCM/sample buffers remain direct `Push` loops.
+
 /// Errors returned by audio buffer operations, codecs, and DSP routines.
 pub enum AudioError {
 	InvalidParameter(String)

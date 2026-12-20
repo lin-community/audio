@@ -197,12 +197,17 @@ pub fun InspectWav(data: List[U8]) -> WavInfo ! AudioError {
 				if cbSize < 22 {
 					return .Err(.InvalidHeader("WAVE_FORMAT_EXTENSIBLE cbSize must be at least 22, got ${cbSize}"))
 				}
-				let validBits = ReadLeU16(data, payloadStart + 18)
-				if validBits > bitsPerSample {
-					return .Err(.InvalidHeader("WAVE_FORMAT_EXTENSIBLE validBits ${validBits} exceeds container bits ${bitsPerSample}"))
+				if chunkSize < 18 + cbSize {
+					return .Err(.InvalidHeader("WAVE_FORMAT_EXTENSIBLE cbSize ${cbSize} exceeds fmt chunk size ${chunkSize}"))
 				}
-				// Validate the standard KSDATAFORMAT_SUBTYPE GUID tail (offset 28..39 in fmt payload: {0000-0010-8000-00AA00389B71}).
-				if data[payloadStart + 28] != 0x00 as U8 || data[payloadStart + 29] != 0x00 as U8 || data[payloadStart + 30] != 0x10 as U8 || data[payloadStart + 31] != 0x00 as U8 || data[payloadStart + 32] != 0x80 as U8 || data[payloadStart + 33] != 0x00 as U8 || data[payloadStart + 34] != 0x00 as U8 || data[payloadStart + 35] != 0xAA as U8 || data[payloadStart + 36] != 0x00 as U8 || data[payloadStart + 37] != 0x38 as U8 || data[payloadStart + 38] != 0x9B as U8 || data[payloadStart + 39] != 0x71 as U8 {
+				let validBits = ReadLeU16(data, payloadStart + 18)
+				if validBits == 0 || validBits > bitsPerSample {
+					return .Err(.InvalidHeader("WAVE_FORMAT_EXTENSIBLE validBits ${validBits} invalid for container bits ${bitsPerSample}"))
+				}
+				// Validate the complete KSDATAFORMAT_SUBTYPE GUID: bytes 24..27 hold
+				// Data1 (the 32-bit subformat tag, with high 16 bits always zero), and
+				// 28..39 the fixed tail `{0000-0010-8000-00AA00389B71}` body.
+				if data[payloadStart + 26] != 0x00 as U8 || data[payloadStart + 27] != 0x00 as U8 || data[payloadStart + 28] != 0x00 as U8 || data[payloadStart + 29] != 0x00 as U8 || data[payloadStart + 30] != 0x10 as U8 || data[payloadStart + 31] != 0x00 as U8 || data[payloadStart + 32] != 0x80 as U8 || data[payloadStart + 33] != 0x00 as U8 || data[payloadStart + 34] != 0x00 as U8 || data[payloadStart + 35] != 0xAA as U8 || data[payloadStart + 36] != 0x00 as U8 || data[payloadStart + 37] != 0x38 as U8 || data[payloadStart + 38] != 0x9B as U8 || data[payloadStart + 39] != 0x71 as U8 {
 					return .Err(.UnsupportedFormat("unsupported WAVE_FORMAT_EXTENSIBLE subformat GUID"))
 				}
 				formatTag = ReadLeU16(data, payloadStart + 24)

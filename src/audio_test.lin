@@ -1378,8 +1378,10 @@ fun AppendLe32Test(out: List[U8], v: U32) {
 	out.Push((v >> 24u32 & 0xFFu32) as U8)
 }
 
-fun MakeExtensibleWav48kStereoFrom16(wav16: List[U8]) -> List[U8] {
-	// Rebuild a WAVE_FORMAT_EXTENSIBLE header around the payload of `wav16` (44-byte standard header).
+fun MakeExtensibleWav48kStereo(wav: List[U8], formatTag: I64, bitsPerSample: I64, validBits: I64) -> List[U8] {
+	// Rebuild a WAVE_FORMAT_EXTENSIBLE header around the payload of a standard 44-byte-header WAV.
+	let blockAlign = 2 * (bitsPerSample / 8)
+	let byteRate = 48000 * blockAlign
 	let out: List[U8] = []
 	PushAscii4(out, 0x52 as U8, 0x49 as U8, 0x46 as U8, 0x46 as U8)
 	PushLeU32(out, 0 as U32)
@@ -1389,17 +1391,14 @@ fun MakeExtensibleWav48kStereoFrom16(wav16: List[U8]) -> List[U8] {
 	PushLeU16(out, 0xFFFE)
 	PushLeU16(out, 2)
 	PushLeU32(out, 48000 as U32)
-	PushLeU32(out, 192000 as U32)
-	PushLeU16(out, 4)
-	PushLeU16(out, 16)
+	PushLeU32(out, byteRate as U32)
+	PushLeU16(out, blockAlign)
+	PushLeU16(out, bitsPerSample)
 	PushLeU16(out, 22)
-	PushLeU16(out, 16)
+	PushLeU16(out, validBits)
 	PushLeU32(out, 3 as U32)
-	// KSDATAFORMAT_SUBTYPE_PCM = {00000001-0000-0010-8000-00AA00389B71}
-	out.Push(1 as U8)
-	out.Push(0 as U8)
-	out.Push(0 as U8)
-	out.Push(0 as U8)
+	// KSDATAFORMAT_SUBTYPE GUID: {00000001/3-0000-0010-8000-00AA00389B71}
+	PushLeU32(out, formatTag as U32)
 	out.Push(0x00 as U8)
 	out.Push(0x00 as U8)
 	out.Push(0x10 as U8)
@@ -1414,8 +1413,8 @@ fun MakeExtensibleWav48kStereoFrom16(wav16: List[U8]) -> List[U8] {
 	out.Push(0x71 as U8)
 	// Copy data chunk (id + size + payload) from offset 36
 	var i: I64 = 36
-	for i < wav16.Len() {
-		out.Push(wav16[i])
+	for i < wav.Len() {
+		out.Push(wav[i])
 		i += 1
 	}
 	let riffSize = (out.Len() - 8) as U32
@@ -1463,7 +1462,7 @@ fun TestWav48kStereoAllFormatsExtensibleAndFloat64(t: ^testing.Test) {
 	AssertNear(t, dec16.SampleAt(2, 1), 0.75, 1.0 / 32768.0 + 1e-12, "48k 16-bit R2")
 
 	// WAVE_FORMAT_EXTENSIBLE PCM16 at 48 kHz stereo decodes identically to plain PCM16.
-	let ext = MakeExtensibleWav48kStereoFrom16(enc16)
+	let ext = MakeExtensibleWav48kStereo(enc16, WAV_FORMAT_PCM, 16, 16)
 	let infoExt = match InspectWav(ext) {
 		.Ok(v) => v
 		.Err(e) => {
@@ -1486,6 +1485,84 @@ fun TestWav48kStereoAllFormatsExtensibleAndFloat64(t: ^testing.Test) {
 		AssertNear(t, decExt.samples[ei], dec16.samples[ei], 0.0, "extensible sample[${ei}]")
 		ei += 1
 	}
+
+	// WAVE_FORMAT_EXTENSIBLE PCM24 and IEEE float32 decode identically to plain variants.
+	let enc24 = match EncodeWav24(src) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let ext24 = MakeExtensibleWav48kStereo(enc24, WAV_FORMAT_PCM, 24, 24)
+	let dec24 = match DecodeWav(enc24) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let decExt24 = match DecodeWav(ext24) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	var e24: I64 = 0
+	for e24 < decExt24.samples.Len() {
+		AssertNear(t, decExt24.samples[e24], dec24.samples[e24], 0.0, "extensible PCM24 sample[${e24}]")
+		e24 += 1
+	}
+
+	let encF32 = match EncodeWav32Float(src) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let extF32 = MakeExtensibleWav48kStereo(encF32, WAV_FORMAT_IEEE_FLOAT, 32, 32)
+	let decF32 = match DecodeWav(encF32) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let decExtF32 = match DecodeWav(extF32) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	var ef32: I64 = 0
+	for ef32 < decExtF32.samples.Len() {
+		AssertNear(t, decExtF32.samples[ef32], decF32.samples[ef32], 0.0, "extensible float32 sample[${ef32}]")
+		ef32 += 1
+	}
+
+	// Malformed extensible headers are rejected explicitly: GUID Data1 high bytes,
+	// cbSize overflowing the fmt chunk, zero validBits, and validBits > container bits.
+	let badGuid = CloneByteList(ext)
+	badGuid[46] = 1 as U8
+	AssertAudioErr(t, DecodeWav(badGuid), "extensible GUID Data1 high byte")
+	let badGuidHi = CloneByteList(ext)
+	badGuidHi[47] = 1 as U8
+	AssertAudioErr(t, DecodeWav(badGuidHi), "extensible GUID Data1 top byte")
+	let badCb = CloneByteList(ext)
+	badCb[36] = 100 as U8
+	badCb[37] = 0 as U8
+	AssertAudioErr(t, DecodeWav(badCb), "extensible cbSize exceeds fmt chunk")
+	let badValidZero = CloneByteList(ext)
+	badValidZero[38] = 0 as U8
+	badValidZero[39] = 0 as U8
+	AssertAudioErr(t, DecodeWav(badValidZero), "extensible validBits zero")
+	let badValidBig = CloneByteList(ext)
+	badValidBig[38] = 17 as U8
+	badValidBig[39] = 0 as U8
+	AssertAudioErr(t, DecodeWav(badValidBig), "extensible validBits exceeds container bits")
 
 	// IEEE float 64-bit round-trip preserves F64 bits exactly at 48 kHz stereo.
 	let encF64 = match EncodeWav64Float(src) {
@@ -1738,17 +1815,34 @@ fun TestSincResamplerRationalKernelTableAndFallback(t: ^testing.Test) {
 	let d0 = DurationSeconds(src)
 	t.Assert(d1 > d0 - 0.001 && d1 < d0 + 0.001, "rational table path preserves duration")
 
-	// Large reduced denominator (>256) exercises the direct per-tap fallback path.
-	let src2 = Sine(440.0, 44100, 882, 0.9)
-	let down2 = match ResampleSinc(src2, 32000, 8) {
+	// Common non-trivial rational ratio (441/320, reduced denominator 320) now also
+	// takes the precomputed kernel-table path (limit 1024 phases).
+	let srcMid = Sine(440.0, 44100, 882, 0.9)
+	let downMid = match ResampleSinc(srcMid, 32000, 8) {
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
 			return
 		}
 	}
-	t.Equal(down2.sampleRate, 32000)
-	t.Assert(down2.FrameCount() >= 639 && down2.FrameCount() <= 641, "44100->32000 frame count")
+	t.Equal(downMid.sampleRate, 32000)
+	t.Assert(downMid.FrameCount() >= 639 && downMid.FrameCount() <= 641, "44100->32000 frame count")
+	t.Assert(Peak(downMid) > 0.7 && Peak(downMid) <= 1.0, "44100->32000 table path preserves sine amplitude")
+	let dMid = DurationSeconds(downMid)
+	let dMid0 = DurationSeconds(srcMid)
+	t.Assert(dMid > dMid0 - 0.001 && dMid < dMid0 + 0.001, "44100->32000 table path preserves duration")
+
+	// Large reduced denominator (>1024 phases) still exercises the direct per-tap fallback path.
+	let src2 = Sine(440.0, 44100, 882, 0.9)
+	let down2 = match ResampleSinc(src2, 32001, 8) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(down2.sampleRate, 32001)
+	t.Assert(down2.FrameCount() >= 639 && down2.FrameCount() <= 641, "44100->32001 frame count")
 	t.Assert(Peak(down2) > 0.7 && Peak(down2) <= 1.0, "fallback path preserves sine amplitude")
 	let d2 = DurationSeconds(down2)
 	let d0b = DurationSeconds(src2)

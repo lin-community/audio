@@ -62,6 +62,32 @@ fun BenchResampleSinc16kTo8k(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchResampleSinc44100To32000(b: ^testing.Bench) {
+	// Rational-phase lookup table path (denominator 320 <= 1024 phases).
+	let src = BenchStereoTone(4410, 44100)
+	b.SetBytes(4410 * 16)
+	b.Iter(() => {
+		match ResampleSinc(src, 32000, 8) {
+			.Ok(out) => b.Keep(out.FrameCount())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchResampleSinc44100To32001Fallback(b: ^testing.Bench) {
+	// Direct per-tap fallback path for large reduced denominators (10667 > 1024 phases).
+	let src = BenchStereoTone(4410, 44100)
+	b.SetBytes(4410 * 16)
+	b.Iter(() => {
+		match ResampleSinc(src, 32001, 8) {
+			.Ok(out) => b.Keep(out.FrameCount())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
 fun BenchWavEncode16Stereo48k(b: ^testing.Bench) {
 	let src = BenchStereoTone(12000, 48000)
 	b.SetBytes(12000 * 4)

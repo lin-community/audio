@@ -495,7 +495,10 @@ fun Sinc(x: F64) -> F64 {
 	math.Sin(px) / px
 }
 
-const MAX_SINC_TABLE_PHASES: I64 = 256
+// Rational-phase kernel table budget. Covers all common audio-rate ratios
+// (44.1k<->32k = 441/320, 48k<->44.1k = 160/147, etc.) while capping total
+// cached weights via MAX_SINC_TABLE_ENTRIES.
+const MAX_SINC_TABLE_PHASES: I64 = 1024
 const MAX_SINC_TABLE_ENTRIES: I64 = 65536
 
 fun GcdI64(a: I64, b: I64) -> I64 {
