@@ -52,6 +52,17 @@ fun CloneByteList(src: List[U8]) -> List[U8] {
 	out
 }
 
+fun TakeBytesPrefix(src: List[U8], n: I64) -> List[U8] {
+	let out: List[U8] = []
+	let lim = if n < src.Len() { n } else { src.Len() }
+	var i: I64 = 0
+	for i < lim {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
 fun AssertNear(t: ^testing.Test, actual: F64, expected: F64, tol: F64, label: String) {
 	let diff = math.Abs(actual - expected)
 	t.Assert(diff <= tol, "${label}: expected ${expected}, got ${actual} (diff ${diff} > ${tol})")
@@ -1173,4 +1184,411 @@ fun TestDspResamplerAndEffects(t: ^testing.Test) {
 
 	let limited = Limiter(loud, 0.5, 0.01)
 	t.Assert(Peak(limited) <= 0.5 + 1e-6, "Limiter caps peak at threshold 0.5, got ${Peak(limited)}")
+}
+
+@Test
+fun TestMixIntoInPlaceAndStereo48k(t: ^testing.Test) {
+	let a = AudioBuffer{ sampleRate: 48000; channels: 2; samples: [0.5, -0.25, 0.25, 0.75] }
+	let b = AudioBuffer{
+		sampleRate: 48000
+		channels: 2
+		samples: [0.2, 0.4, -0.4, 0.1, 1.0, 1.0]
+	}
+	// MixInto mutates a's sample list in place over the overlap only (2 frames)
+	let ret = match MixInto(a, b, 0.5) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(ret.FrameCount(), 2)
+	AssertNear(t, a.samples[0], 0.5 + 0.2 * 0.5, 1e-12, "inplace[0]")
+	AssertNear(t, a.samples[1], -0.25 + 0.4 * 0.5, 1e-12, "inplace[1]")
+	AssertNear(t, a.samples[2], 0.25 - 0.4 * 0.5, 1e-12, "inplace[2]")
+	AssertNear(t, a.samples[3], 0.75 + 0.1 * 0.5, 1e-12, "inplace[3]")
+
+	let mono = AudioBuffer{ sampleRate: 44100; channels: 1; samples: [0.1, 0.2] }
+	AssertAudioErr(t, MixInto(a, mono, 1.0), "MixInto sample rate mismatch")
+
+	// 48 kHz stereo resampling preserves duration and channel count.
+	let stereo48 = AudioBuffer{
+		sampleRate: 48000
+		channels: 2
+		samples: [0.0, 0.0, 0.5, -0.5, 1.0, 0.25, -0.25, 0.75]
+	}
+	let up = match ResampleLinear(stereo48, 96000) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(up.sampleRate, 96000)
+	t.Equal(up.channels, 2)
+	t.Equal(up.FrameCount(), 8)
+	AssertNear(t, DurationSeconds(up), DurationSeconds(stereo48), 1e-9, "48k stereo linear duration")
+	let down = match ResampleSinc(stereo48, 24000, 8) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(down.sampleRate, 24000)
+	t.Equal(down.channels, 2)
+	t.Equal(down.FrameCount(), 2)
+	AssertNear(t, DurationSeconds(down), DurationSeconds(stereo48), 1e-9, "48k stereo sinc duration")
+}
+
+fun AppendLe32Test(out: List[U8], v: U32) {
+	out.Push((v & 0xFFu32) as U8)
+	out.Push((v >> 8u32 & 0xFFu32) as U8)
+	out.Push((v >> 16u32 & 0xFFu32) as U8)
+	out.Push((v >> 24u32 & 0xFFu32) as U8)
+}
+
+fun MakeExtensibleWav48kStereoFrom16(wav16: List[U8]) -> List[U8] {
+	// Rebuild a WAVE_FORMAT_EXTENSIBLE header around the payload of `wav16` (44-byte standard header).
+	let out: List[U8] = []
+	PushAscii4(out, 0x52 as U8, 0x49 as U8, 0x46 as U8, 0x46 as U8)
+	PushLeU32(out, 0 as U32)
+	PushAscii4(out, 0x57 as U8, 0x41 as U8, 0x56 as U8, 0x45 as U8)
+	PushAscii4(out, 0x66 as U8, 0x6D as U8, 0x74 as U8, 0x20 as U8)
+	PushLeU32(out, 40 as U32)
+	PushLeU16(out, 0xFFFE)
+	PushLeU16(out, 2)
+	PushLeU32(out, 48000 as U32)
+	PushLeU32(out, 192000 as U32)
+	PushLeU16(out, 4)
+	PushLeU16(out, 16)
+	PushLeU16(out, 22)
+	PushLeU16(out, 16)
+	PushLeU32(out, 3 as U32)
+	// KSDATAFORMAT_SUBTYPE_PCM = {00000001-0000-0010-8000-00AA00389B71}
+	out.Push(1 as U8)
+	out.Push(0 as U8)
+	out.Push(0 as U8)
+	out.Push(0 as U8)
+	out.Push(0x00 as U8)
+	out.Push(0x00 as U8)
+	out.Push(0x10 as U8)
+	out.Push(0x00 as U8)
+	out.Push(0x80 as U8)
+	out.Push(0x00 as U8)
+	out.Push(0x00 as U8)
+	out.Push(0xAA as U8)
+	out.Push(0x00 as U8)
+	out.Push(0x38 as U8)
+	out.Push(0x9B as U8)
+	out.Push(0x71 as U8)
+	// Copy data chunk (id + size + payload) from offset 36
+	var i: I64 = 36
+	for i < wav16.Len() {
+		out.Push(wav16[i])
+		i += 1
+	}
+	let riffSize = (out.Len() - 8) as U32
+	out[4] = (riffSize & 0xFFu32) as U8
+	out[5] = (riffSize >> 8u32 & 0xFFu32) as U8
+	out[6] = (riffSize >> 16u32 & 0xFFu32) as U8
+	out[7] = (riffSize >> 24u32 & 0xFFu32) as U8
+	out
+}
+
+@Test
+fun TestWav48kStereoAllFormatsExtensibleAndFloat64(t: ^testing.Test) {
+	let samples: List[F64] = [-1.0, 0.0, -0.5, 0.25, -0.125, 0.75, 0.5, -0.875, 1.0, -1.0, 0.0, 0.5]
+	let src = AudioBuffer{ sampleRate: 48000; channels: 2; samples: samples }
+
+	let enc16 = match EncodeWav16(src) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	let info16 = match InspectWav(enc16) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	t.Equal(info16.sampleRate, 48000)
+	t.Equal(info16.channels, 2)
+	t.Equal(info16.frameCount, 6)
+	t.Equal(info16.bitsPerSample, 16)
+	let dec16 = match DecodeWav(enc16) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(dec16.FrameCount(), 6)
+	AssertNear(t, dec16.SampleAt(0, 0), -1.0, 1.0 / 32768.0 + 1e-12, "48k 16-bit L0")
+	AssertNear(t, dec16.SampleAt(2, 1), 0.75, 1.0 / 32768.0 + 1e-12, "48k 16-bit R2")
+
+	// WAVE_FORMAT_EXTENSIBLE PCM16 at 48 kHz stereo decodes identically to plain PCM16.
+	let ext = MakeExtensibleWav48kStereoFrom16(enc16)
+	let infoExt = match InspectWav(ext) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(infoExt.formatTag, WAV_FORMAT_PCM)
+	t.Equal(infoExt.sampleRate, 48000)
+	t.Equal(infoExt.channels, 2)
+	let decExt = match DecodeWav(ext) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	var ei: I64 = 0
+	for ei < decExt.samples.Len() {
+		AssertNear(t, decExt.samples[ei], dec16.samples[ei], 0.0, "extensible sample[${ei}]")
+		ei += 1
+	}
+
+	// IEEE float 64-bit round-trip preserves F64 bits exactly at 48 kHz stereo.
+	let encF64 = match EncodeWav64Float(src) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let infoF64 = match InspectWav(encF64) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(infoF64.formatTag, WAV_FORMAT_IEEE_FLOAT)
+	t.Equal(infoF64.bitsPerSample, 64)
+	let decF64 = match DecodeWav(encF64) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(decF64.FrameCount(), 6)
+	var fi: I64 = 0
+	for fi < src.samples.Len() {
+		AssertNear(t, decF64.samples[fi], src.samples[fi], 0.0, "wav f64 exact[${fi}]")
+		fi += 1
+	}
+
+	// Unsupported format tag (ADPCM = 2) and unsupported bit depth (20-bit PCM) rejected clearly.
+	let adpcm = CloneByteList(enc16)
+	adpcm[20] = 2 as U8
+	adpcm[21] = 0 as U8
+	AssertAudioErr(t, DecodeWav(adpcm), "unsupported WAV format tag 2")
+	let bits20 = CloneByteList(enc16)
+	bits20[34] = 20 as U8
+	bits20[35] = 0 as U8
+	AssertAudioErr(t, DecodeWav(bits20), "unsupported PCM bit depth 20")
+	// Truncated encodings
+	AssertAudioErr(t, DecodeWav(TakeBytesPrefix(enc16, 10)), "WAV 10-byte truncated header")
+	AssertAudioErr(t, DecodeWav(TakeBytesPrefix(enc16, 40)), "WAV truncated fmt/data")
+	AssertAudioErr(t, DecodeWav(TakeBytesPrefix(encF64, encF64.Len() - 3)), "WAV f64 truncated payload")
+}
+
+@Test
+fun TestFlacMaxBlockSize48kStereoAndErrors(t: ^testing.Test) {
+	// 1. Maximum RFC 9639 fixed block size = 65535 (CONSTANT subframe keeps encoding fast).
+	let maxBlock: I64 = 65535
+	let constSamples: List[F64] = []
+	var i: I64 = 0
+	for i < maxBlock {
+		constSamples.Push(0.25)
+		i += 1
+	}
+	let maxBuf = AudioBuffer{ sampleRate: 48000; channels: 1; samples: constSamples }
+	let encMax = match EncodeFlacWithOptions(maxBuf, FlacEncodeOptions{ bitsPerSample: 16; blockSize: maxBlock; stereoMode: .Auto }) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let infoMax = match InspectFlac(encMax) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(infoMax.maxBlockSize, maxBlock)
+	t.Equal(infoMax.totalSamples, maxBlock)
+	let decMax = match DecodeFlac(encMax) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(decMax.FrameCount(), maxBlock)
+	AssertNear(t, decMax.samples[0], 0.25, 1e-12, "flac max block first")
+	AssertNear(t, decMax.samples[maxBlock - 1], 0.25, 1e-12, "flac max block last")
+
+	// 2. 48 kHz stereo 16-bit FLAC round-trip.
+	let stereo = AudioBuffer{
+		sampleRate: 48000
+		channels: 2
+		samples: [0.0, -0.5, 0.25, 0.5, -0.25, 0.75, 0.5, -0.5, 0.125, -0.125, 0.0, 0.25]
+	}
+	let encSt = match EncodeFlacWithOptions(stereo, FlacEncodeOptions{ bitsPerSample: 16; blockSize: 2048; stereoMode: .Auto }) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let infoSt = match InspectFlac(encSt) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(infoSt.sampleRate, 48000)
+	t.Equal(infoSt.channels, 2)
+	let decSt = match DecodeFlac(encSt) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(decSt.FrameCount(), 6)
+	AssertNear(t, decSt.samples[0], 0.0, 0.0, "48k stereo flac[0]")
+	AssertNear(t, decSt.samples[1], -0.5, 0.0, "48k stereo flac[1]")
+	AssertNear(t, decSt.samples[7], -0.5, 0.0, "48k stereo flac[7]")
+
+	// 3. Invalid encoder options reject clearly.
+	let base = AudioBuffer{ sampleRate: 44100; channels: 1; samples: [0.0, 0.0] }
+	AssertAudioErr(t, EncodeFlacWithOptions(base, FlacEncodeOptions{ bitsPerSample: 12; blockSize: 4096; stereoMode: .Auto }), "FLAC bps 12")
+	AssertAudioErr(t, EncodeFlacWithOptions(base, FlacEncodeOptions{ bitsPerSample: 16; blockSize: 15; stereoMode: .Auto }), "FLAC blockSize 15")
+	AssertAudioErr(t, EncodeFlacWithOptions(base, FlacEncodeOptions{ bitsPerSample: 16; blockSize: 65536; stereoMode: .Auto }), "FLAC blockSize 65536")
+	AssertAudioErr(t, DecodeFlac(TakeBytesPrefix(encMax, 20)), "FLAC truncated metadata")
+	AssertAudioErr(t, DecodeFlac(TakeBytesPrefix(encMax, encMax.Len() - 1)), "FLAC truncated frame")
+}
+
+@Test
+fun TestOggVorbisCommentPacketsAndTruncation(t: ^testing.Test) {
+	// Construct a Vorbis-style 3-packet stream: identification (BOS), comment header, audio packets.
+	let ident: List[U8] = []
+	ident.Push(0x01 as U8)
+	for b in BytesFromAscii("vorbis") {
+		ident.Push(b)
+	}
+	PushLeU32(ident, 0 as U32)
+	ident.Push(2 as U8)
+	PushLeU32(ident, 48000 as U32)
+
+	let vendor = BytesFromAscii("LinAudioTest")
+	let comment = BytesFromAscii("TITLE=48k Stereo Test")
+	let commentHdr: List[U8] = []
+	commentHdr.Push(0x03 as U8)
+	for b in BytesFromAscii("vorbis") {
+		commentHdr.Push(b)
+	}
+	PushLeU32(commentHdr, vendor.Len() as U32)
+	for b in vendor {
+		commentHdr.Push(b)
+	}
+	PushLeU32(commentHdr, 1 as U32)
+	PushLeU32(commentHdr, comment.Len() as U32)
+	for b in comment {
+		commentHdr.Push(b)
+	}
+
+	let audio1: List[U8] = []
+	var i: I64 = 0
+	for i < 320 {
+		audio1.Push((i * 3 + 1 & 0xFF) as U8)
+		i += 1
+	}
+	let audio2: List[U8] = []
+	i = 0
+	for i < 64 {
+		audio2.Push((i * 5 + 7 & 0xFF) as U8)
+		i += 1
+	}
+
+	var writer = NewOggPacketStream(0x4C494E31 as U32)
+	match writer.WritePacket(ident, 0, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	match writer.WritePacket(commentHdr, 0, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	match writer.WritePacket(audio1, 48000, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	writer.Flush()
+	match writer.WritePacket(audio2, 96000, true) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let wire = match writer.Encode() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	var reader = match DecodeOggPacketStream(wire) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	let pkts = reader.Packets()
+	t.Equal(pkts.Len(), 4)
+	t.Assert(EqualByteLists(pkts[0].data, ident), "Vorbis ident packet preserved")
+	t.Assert(EqualByteLists(pkts[1].data, commentHdr), "Vorbis comment header preserved")
+	t.Assert(EqualByteLists(pkts[2].data, audio1), "Vorbis audio packet 1 preserved")
+	t.Assert(EqualByteLists(pkts[3].data, audio2), "Vorbis audio packet 2 preserved")
+	t.Equal(pkts[2].granulePosition, 48000)
+	t.Equal(pkts[3].granulePosition, 96000)
+	t.Assert(pkts[3].eos, "last audio packet has EOS")
+	t.Equal(pkts[0].serialNumber, 0x4C494E31 as U32)
+
+	// Truncated Ogg streams reject instead of panicking.
+	AssertAudioErr(t, DecodeOggPages(TakeBytesPrefix(wire, 10)), "Ogg truncated header")
+	AssertAudioErr(t, DecodeOggPages(TakeBytesPrefix(wire, 27)), "Ogg truncated segment table")
+	AssertAudioErr(t, DecodeOggPages(TakeBytesPrefix(wire, wire.Len() - 1)), "Ogg truncated body")
+	AssertAudioErr(t, DecodeOggPacketStream(TakeBytesPrefix(wire, 30)), "Ogg stream truncated")
 }
