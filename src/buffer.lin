@@ -1,0 +1,466 @@
+//! Core audio buffer representation, error types, and channel/sample utilities.
+
+import core.math
+
+/// Errors returned by audio buffer operations, codecs, and DSP routines.
+pub enum AudioError {
+	InvalidParameter(String)
+	UnexpectedEof(String)
+	InvalidHeader(String)
+	UnsupportedFormat(String)
+	ChecksumMismatch(String)
+	CorruptData(String)
+	BufferMismatch(String)
+}
+
+def AudioError {
+	/// Formats this error as a human-readable diagnostic message.
+	pub fun Message(self) -> String {
+		match self {
+			.InvalidParameter(msg) => "audio: invalid parameter: " + msg
+			.UnexpectedEof(ctx) => "audio: unexpected EOF while reading " + ctx
+			.InvalidHeader(msg) => "audio: invalid header: " + msg
+			.UnsupportedFormat(msg) => "audio: unsupported format: " + msg
+			.ChecksumMismatch(msg) => "audio: checksum mismatch: " + msg
+			.CorruptData(msg) => "audio: corrupt data: " + msg
+			.BufferMismatch(msg) => "audio: buffer mismatch: " + msg
+		}
+	}
+}
+
+def AudioError: ToString {
+	pub fun ToString(self) -> String {
+		self.Message()
+	}
+}
+
+/// Interleaved floating-point PCM audio buffer with normalized samples in `[-1.0, 1.0]`.
+pub struct AudioBuffer {
+	pub sampleRate: I64
+	pub channels: I64
+	pub samples: List[F64]
+}
+
+/// Creates a validated `AudioBuffer`.
+pub fun NewBuffer(sampleRate: I64, channels: I64, samples: List[F64]) -> AudioBuffer ! AudioError {
+	if sampleRate <= 0 {
+		return .Err(.InvalidParameter("sampleRate must be positive"))
+	}
+	if channels <= 0 { return .Err(.InvalidParameter("channels must be positive")) }
+	if samples.Len() % channels != 0 {
+		return .Err(.InvalidParameter("samples length must be divisible by channels"))
+	}
+	.Ok(AudioBuffer{ sampleRate: sampleRate; channels: channels; samples: samples })
+}
+
+/// Allocates a silent (all-zero) `AudioBuffer` with `frameCount` frames.
+pub fun Silence(sampleRate: I64, channels: I64, frameCount: I64) -> AudioBuffer ! AudioError {
+	if sampleRate <= 0 {
+		return .Err(.InvalidParameter("sampleRate must be positive"))
+	}
+	if channels <= 0 { return .Err(.InvalidParameter("channels must be positive")) }
+	if frameCount < 0 {
+		return .Err(.InvalidParameter("frameCount must be non-negative"))
+	}
+	let total = frameCount * channels
+	let samples: List[F64] = []
+	var i: I64 = 0
+	for i < total {
+		samples.Push(0.0)
+		i += 1
+	}
+	.Ok(AudioBuffer{ sampleRate: sampleRate; channels: channels; samples: samples })
+}
+
+def AudioBuffer {
+	/// Returns the number of multi-channel sample frames in this buffer.
+	pub fun FrameCount(self) -> I64 {
+		if self.channels <= 0 { return 0 }
+		self.samples.Len() / self.channels
+	}
+
+	/// Returns the playback duration of this buffer in seconds.
+
+	pub fun DurationSeconds(self) -> F64 {
+		if self.sampleRate <= 0 || self.channels <= 0 { return 0.0 }
+		self.FrameCount() as F64 / self.sampleRate as F64
+	}
+
+	/// Returns the maximum absolute sample amplitude across all channels.
+
+	pub fun Peak(self) -> F64 {
+		var p = 0.0
+		var i: I64 = 0
+		for i < self.samples.Len() {
+			let a = math.Abs(self.samples[i])
+			if a > p {
+				p = a
+			}
+			i += 1
+		}
+		p
+	}
+
+	/// Returns the root-mean-square (RMS) level across all samples.
+
+	pub fun Rms(self) -> F64 {
+		if self.samples.Len() == 0 { return 0.0 }
+		var sumSq = 0.0
+		var i: I64 = 0
+		for i < self.samples.Len() {
+			let s = self.samples[i]
+			sumSq += s * s
+			i += 1
+		}
+		math.Sqrt(sumSq / self.samples.Len() as F64)
+	}
+
+	/// Returns the sample value at `(frame, channel)`, or `0.0` if out of bounds.
+
+	pub fun SampleAt(self, frame: I64, channel: I64) -> F64 {
+		if frame < 0 || channel < 0 || channel >= self.channels { return 0.0 }
+		let idx = frame * self.channels + channel
+		if idx < 0 || idx >= self.samples.Len() { return 0.0 }
+		self.samples[idx]
+	}
+
+	/// Returns a deep copy of this buffer.
+
+	pub fun Clone(self) -> AudioBuffer {
+		let out: List[F64] = []
+		var i: I64 = 0
+		for i < self.samples.Len() {
+			out.Push(self.samples[i])
+			i += 1
+		}
+		AudioBuffer{ sampleRate: self.sampleRate; channels: self.channels; samples: out }
+	}
+
+	/// Downmixes this buffer to mono by averaging all channels per frame.
+
+	pub fun ToMono(self) -> AudioBuffer {
+		if self.channels <= 1 { return self.Clone() }
+		let frames = self.FrameCount()
+		let invCh = 1.0 / self.channels as F64
+		let out: List[F64] = []
+		var f: I64 = 0
+		for f < frames {
+			let base = f * self.channels
+			var sum = 0.0
+			var c: I64 = 0
+			for c < self.channels {
+				sum += self.samples[base + c]
+				c += 1
+			}
+			out.Push(sum * invCh)
+			f += 1
+		}
+		AudioBuffer{ sampleRate: self.sampleRate; channels: 1; samples: out }
+	}
+
+	/// Converts this buffer to 2-channel stereo.
+	/// Mono buffers are duplicated across L/R; multi-channel buffers keep channels 0 and 1.
+
+	pub fun ToStereo(self) -> AudioBuffer {
+		if self.channels == 2 { return self.Clone() }
+		let frames = self.FrameCount()
+		let out: List[F64] = []
+		if self.channels == 1 {
+			var f: I64 = 0
+			for f < frames {
+				let s = self.samples[f]
+				out.Push(s)
+				out.Push(s)
+				f += 1
+			}
+		} else if self.channels > 2 {
+			var f: I64 = 0
+			for f < frames {
+				let base = f * self.channels
+				out.Push(self.samples[base])
+				out.Push(self.samples[base + 1])
+				f += 1
+			}
+		}
+		AudioBuffer{ sampleRate: self.sampleRate; channels: 2; samples: out }
+	}
+
+	/// Extracts frames in `[startFrame, endFrame)`.
+
+	pub fun Trim(self, startFrame: I64, endFrame: I64) -> AudioBuffer ! AudioError {
+		let frames = self.FrameCount()
+		if startFrame < 0 || endFrame < startFrame || endFrame > frames {
+			return .Err(.InvalidParameter("trim range [${startFrame}, ${endFrame}) out of bounds for ${frames} frames"))
+		}
+		let startIdx = startFrame * self.channels
+		let endIdx = endFrame * self.channels
+		let out: List[F64] = []
+		var i = startIdx
+		for i < endIdx {
+			out.Push(self.samples[i])
+			i += 1
+		}
+		.Ok(AudioBuffer{ sampleRate: self.sampleRate; channels: self.channels; samples: out })
+	}
+
+	/// Returns a new buffer with all samples scaled by linear factor `gain`.
+
+	pub fun ApplyGain(self, gain: F64) -> AudioBuffer {
+		let out: List[F64] = []
+		var i: I64 = 0
+		for i < self.samples.Len() {
+			out.Push(self.samples[i] * gain)
+			i += 1
+		}
+		AudioBuffer{ sampleRate: self.sampleRate; channels: self.channels; samples: out }
+	}
+
+	/// Normalizes this buffer so its peak amplitude equals `targetPeak`.
+
+	pub fun Normalize(self, targetPeak: F64) -> AudioBuffer {
+		let peak = self.Peak()
+		if peak == 0.0 || targetPeak < 0.0 { return self.Clone() }
+		if targetPeak == 0.0 { return self.ApplyGain(0.0) }
+		self.ApplyGain(targetPeak / peak)
+	}
+}
+
+/// Returns the number of multi-channel sample frames in `buf`.
+pub fun FrameCount(buf: AudioBuffer) -> I64 {
+	buf.FrameCount()
+}
+
+/// Returns the playback duration of `buf` in seconds.
+pub fun DurationSeconds(buf: AudioBuffer) -> F64 {
+	buf.DurationSeconds()
+}
+
+/// Returns the peak absolute sample amplitude of `buf`.
+pub fun Peak(buf: AudioBuffer) -> F64 {
+	buf.Peak()
+}
+
+/// Returns the RMS amplitude of `buf`.
+pub fun Rms(buf: AudioBuffer) -> F64 {
+	buf.Rms()
+}
+
+/// Downmixes `buf` to 1-channel mono.
+pub fun ToMono(buf: AudioBuffer) -> AudioBuffer {
+	buf.ToMono()
+}
+
+/// Converts `buf` to 2-channel stereo.
+pub fun ToStereo(buf: AudioBuffer) -> AudioBuffer {
+	buf.ToStereo()
+}
+
+/// Extracts frames in `[startFrame, endFrame)` from `buf`.
+pub fun Trim(buf: AudioBuffer, startFrame: I64, endFrame: I64) -> AudioBuffer ! AudioError {
+	buf.Trim(startFrame, endFrame)
+}
+
+/// Concatenates two compatible audio buffers end-to-end.
+pub fun Concat(a: AudioBuffer, b: AudioBuffer) -> AudioBuffer ! AudioError {
+	if a.sampleRate != b.sampleRate {
+		return .Err(.BufferMismatch("sample rate mismatch: ${a.sampleRate} vs ${b.sampleRate}"))
+	}
+	if a.channels != b.channels {
+		return .Err(.BufferMismatch("channel count mismatch: ${a.channels} vs ${b.channels}"))
+	}
+	let out: List[F64] = []
+	var i: I64 = 0
+	for i < a.samples.Len() {
+		out.Push(a.samples[i])
+		i += 1
+	}
+	var j: I64 = 0
+	for j < b.samples.Len() {
+		out.Push(b.samples[j])
+		j += 1
+	}
+	.Ok(AudioBuffer{ sampleRate: a.sampleRate; channels: a.channels; samples: out })
+}
+
+/// Mixes two compatible audio buffers with linear gains `gainA` and `gainB`.
+/// Shorter buffers are zero-padded to the length of the longer buffer.
+pub fun Mix(a: AudioBuffer, b: AudioBuffer, gainA: F64, gainB: F64) -> AudioBuffer ! AudioError {
+	if a.sampleRate != b.sampleRate {
+		return .Err(.BufferMismatch("sample rate mismatch: ${a.sampleRate} vs ${b.sampleRate}"))
+	}
+	if a.channels != b.channels {
+		return .Err(.BufferMismatch("channel count mismatch: ${a.channels} vs ${b.channels}"))
+	}
+	let lenA = a.samples.Len()
+	let lenB = b.samples.Len()
+	let total = math.MaxI64(lenA, lenB)
+	let out: List[F64] = []
+	var i: I64 = 0
+	for i < total {
+		let sa = if i < lenA { a.samples[i] } else { 0.0 }
+		let sb = if i < lenB { b.samples[i] } else { 0.0 }
+		out.Push(sa * gainA + sb * gainB)
+		i += 1
+	}
+	.Ok(AudioBuffer{ sampleRate: a.sampleRate; channels: a.channels; samples: out })
+}
+
+/// Returns a new buffer with every sample of `buf` scaled by `gain`.
+pub fun ApplyGain(buf: AudioBuffer, gain: F64) -> AudioBuffer {
+	buf.ApplyGain(gain)
+}
+
+/// Normalizes `buf` so its peak amplitude equals `targetPeak`.
+pub fun Normalize(buf: AudioBuffer, targetPeak: F64) -> AudioBuffer {
+	buf.Normalize(targetPeak)
+}
+
+// ----------------------------------------------------------------------------
+// Internal byte / endianness helpers shared across codecs
+// ----------------------------------------------------------------------------
+
+fun ClampSample(x: F64) -> F64 {
+	math.Clamp(x, -1.0, 1.0)
+}
+
+fun MatchAscii4(data: List[U8], off: I64, a: U8, b: U8, c: U8, d: U8) -> Bool {
+	if off < 0 || off + 4 > data.Len() { return false }
+	data[off] == a && data[off + 1] == b && data[off + 2] == c && data[off + 3] == d
+}
+
+fun PushAscii4(out: List[U8], a: U8, b: U8, c: U8, d: U8) {
+	out.Push(a)
+	out.Push(b)
+	out.Push(c)
+	out.Push(d)
+}
+
+fun ReadLeU16(buf: List[U8], off: I64) -> I64 {
+	buf[off] as I64 | buf[off + 1] as I64 << 8
+}
+
+fun ReadLeI16(buf: List[U8], off: I64) -> I64 {
+	let u = ReadLeU16(buf, off)
+	if u >= 32768 {
+		u - 65536
+	} else {
+		u
+	}
+}
+
+fun ReadLeI24(buf: List[U8], off: I64) -> I64 {
+	let u = buf[off] as I64 | buf[off + 1] as I64 << 8 | buf[off + 2] as I64 << 16
+	if u >= 8388608 {
+		u - 16777216
+	} else {
+		u
+	}
+}
+
+fun ReadLeU32(buf: List[U8], off: I64) -> U32 {
+	let b0 = buf[off] as U32
+	let b1 = buf[off + 1] as U32
+	let b2 = buf[off + 2] as U32
+	let b3 = buf[off + 3] as U32
+	b0 | b1 << 8 as U32 | b2 << 16 as U32 | b3 << 24 as U32
+}
+
+fun ReadLeI32(buf: List[U8], off: I64) -> I64 {
+	let u = ReadLeU32(buf, off) as I64
+	if u >= 2147483648 {
+		u - 4294967296
+	} else {
+		u
+	}
+}
+
+fun ReadLeU64(buf: List[U8], off: I64) -> U64 {
+	let lo = ReadLeU32(buf, off) as U64
+	let hi = ReadLeU32(buf, off + 4) as U64
+	lo | hi << 32 as U64
+}
+
+fun ReadLeI64(buf: List[U8], off: I64) -> I64 {
+	ReadLeU64(buf, off) as I64
+}
+
+fun PushLeU16(out: List[U8], v: I64) {
+	out.Push((v & 0xFF) as U8)
+	out.Push((v >> 8 & 0xFF) as U8)
+}
+
+fun PushLeU24(out: List[U8], v: I64) {
+	out.Push((v & 0xFF) as U8)
+	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push((v >> 16 & 0xFF) as U8)
+}
+
+fun PushLeU32(out: List[U8], v: U32) {
+	out.Push((v & 0xFF as U32) as U8)
+	out.Push((v >> 8 as U32 & 0xFF as U32) as U8)
+	out.Push((v >> 16 as U32 & 0xFF as U32) as U8)
+	out.Push((v >> 24 as U32 & 0xFF as U32) as U8)
+}
+
+fun PushLeU64(out: List[U8], v: U64) {
+	PushLeU32(out, (v & 0xFFFFFFFF as U64) as U32)
+	PushLeU32(out, (v >> 32 as U64 & 0xFFFFFFFF as U64) as U32)
+}
+
+fun ReadBeU16(buf: List[U8], off: I64) -> I64 {
+	buf[off] as I64 << 8 | buf[off + 1] as I64
+}
+
+fun ReadBeU24(buf: List[U8], off: I64) -> I64 {
+	buf[off] as I64 << 16 | buf[off + 1] as I64 << 8 | buf[off + 2] as I64
+}
+
+fun ReadBeU32(buf: List[U8], off: I64) -> U32 {
+	let b0 = buf[off] as U32
+	let b1 = buf[off + 1] as U32
+	let b2 = buf[off + 2] as U32
+	let b3 = buf[off + 3] as U32
+	b0 << 24 as U32 | b1 << 16 as U32 | b2 << 8 as U32 | b3
+}
+
+fun PushBeU16(out: List[U8], v: I64) {
+	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push((v & 0xFF) as U8)
+}
+
+fun PushBeU24(out: List[U8], v: I64) {
+	out.Push((v >> 16 & 0xFF) as U8)
+	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push((v & 0xFF) as U8)
+}
+
+fun HexNibble(n: I64) -> U8 {
+	if n < 10 {
+		(48 + n) as U8
+	} else {
+		(87 + n) as U8
+	}
+}
+
+fun HexBytes(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i] as I64
+		sb.AppendByte(HexNibble(b >> 4 & 0xF))
+		sb.AppendByte(HexNibble(b & 0xF))
+		i += 1
+	}
+	sb.Build()
+}
+
+fun HexU32(v: U32) -> String {
+	let sb = StringBuilder.New()
+	var shift: I64 = 28
+	for shift >= 0 {
+		let nib = (v >> shift as U32 & 0xF as U32) as I64
+		sb.AppendByte(HexNibble(nib))
+		shift -= 4
+	}
+	sb.Build()
+}

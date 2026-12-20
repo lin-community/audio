@@ -1,0 +1,1176 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun BytesFromAscii(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+fun HexVal(c: I64) -> I64 {
+	if c >= 48 && c <= 57 { return c - 48 }
+	if c >= 97 && c <= 102 { return c - 87 }
+	if c >= 65 && c <= 70 { return c - 55 }
+	0
+}
+
+fun BytesFromHex(hex: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i + 1 < hex.Len() {
+		let hi = HexVal(hex.ByteAt(i) as I64)
+		let lo = HexVal(hex.ByteAt(i + 1) as I64)
+		out.Push((hi << 4 | lo) as U8)
+		i += 2
+	}
+	out
+}
+
+fun EqualByteLists(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+fun CloneByteList(src: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun AssertNear(t: ^testing.Test, actual: F64, expected: F64, tol: F64, label: String) {
+	let diff = math.Abs(actual - expected)
+	t.Assert(diff <= tol, "${label}: expected ${expected}, got ${actual} (diff ${diff} > ${tol})")
+}
+
+fun AssertAudioErr[T](t: ^testing.Test, res: T ! AudioError, label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected AudioError for " + label + ", got Ok")
+		.Err(e) => t.Assert(e.Message().Len() > 0, "error message non-empty for " + label)
+	}
+}
+
+fun FindPeakBin(mags: List[F64]) -> I64 {
+	var bestIdx: I64 = 0
+	var bestVal = -1.0
+	var i: I64 = 0
+	for i < mags.Len() {
+		if mags[i] > bestVal {
+			bestVal = mags[i]
+			bestIdx = i
+		}
+		i += 1
+	}
+	bestIdx
+}
+
+// ============================================================================
+// 1. Core AudioBuffer Tests
+// ============================================================================
+
+@Test
+fun TestAudioBufferCoreOps(t: ^testing.Test) {
+	let buf = match NewBuffer(44100, 2, [0.5, -0.5, 1.0, 0.0, -0.25, 0.25, 0.0, 0.0]) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	t.Equal(FrameCount(buf), 4)
+	AssertNear(t, DurationSeconds(buf), 4.0 / 44100.0, 1e-12, "duration")
+	AssertNear(t, Peak(buf), 1.0, 1e-12, "peak")
+	// Sum of squares = 0.25 + 0.25 + 1.0 + 0 + 0.0625 + 0.0625 + 0 + 0 = 1.625; / 8 = 0.203125
+	AssertNear(t, Rms(buf), math.Sqrt(0.203125), 1e-12, "rms")
+
+	// ToMono averages L and R per frame
+	let mono = ToMono(buf)
+	t.Equal(mono.channels, 1)
+	t.Equal(mono.FrameCount(), 4)
+	AssertNear(t, mono.samples[0], 0.0, 1e-12, "mono[0]")
+	AssertNear(t, mono.samples[1], 0.5, 1e-12, "mono[1]")
+	AssertNear(t, mono.samples[2], 0.0, 1e-12, "mono[2]")
+	AssertNear(t, mono.samples[3], 0.0, 1e-12, "mono[3]")
+
+	// ToStereo duplicates mono samples
+	let stereo = ToStereo(mono)
+	t.Equal(stereo.channels, 2)
+	t.Equal(stereo.FrameCount(), 4)
+	AssertNear(t, stereo.SampleAt(1, 0), 0.5, 1e-12, "stereo[1,0]")
+	AssertNear(t, stereo.SampleAt(1, 1), 0.5, 1e-12, "stereo[1,1]")
+
+	// Trim
+	let trimmed = match Trim(buf, 1, 3) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(trimmed.FrameCount(), 2)
+	AssertNear(t, trimmed.SampleAt(0, 0), 1.0, 1e-12, "trimmed[0,0]")
+	AssertNear(t, trimmed.SampleAt(1, 1), 0.25, 1e-12, "trimmed[1,1]")
+
+	// Concat
+	let cat = match Concat(trimmed, trimmed) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(cat.FrameCount(), 4)
+	AssertNear(t, cat.SampleAt(2, 0), 1.0, 1e-12, "cat[2,0]")
+
+	// Mix (unequal lengths zero-padded)
+	let mixed = match Mix(buf, trimmed, 0.5, 0.25) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(mixed.FrameCount(), 4)
+	AssertNear(t, mixed.SampleAt(0, 0), 0.5 * 0.5 + 1.0 * 0.25, 1e-12, "mix[0,0]")
+	AssertNear(t, mixed.SampleAt(2, 0), -0.25 * 0.5, 1e-12, "mix[2,0]")
+
+	// ApplyGain & Normalize
+	let quiet = ApplyGain(buf, 0.25)
+	AssertNear(t, Peak(quiet), 0.25, 1e-12, "gain peak")
+	let normed = Normalize(quiet, 0.8)
+	AssertNear(t, Peak(normed), 0.8, 1e-12, "normalized peak")
+
+	// Silence & error paths
+	let sil = match Silence(48000, 2, 10) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(sil.FrameCount(), 10)
+	AssertNear(t, Peak(sil), 0.0, 1e-12, "silence peak")
+
+	AssertAudioErr(t, NewBuffer(0, 1, []), "zero sampleRate")
+	AssertAudioErr(t, NewBuffer(44100, 2, [0.1]), "misaligned samples")
+	AssertAudioErr(t, Trim(buf, 2, 1), "inverted trim")
+	AssertAudioErr(t, Concat(buf, sil), "mismatched sampleRate concat")
+	AssertAudioErr(t, Mix(buf, mono, 1.0, 1.0), "mismatched channels mix")
+}
+
+// ============================================================================
+// 2. RIFF WAVE Codec Tests & Python stdlib `wave` Bit-for-Bit Golden Vectors
+// ============================================================================
+
+@Test
+fun TestWavFloat32BitConversion(t: ^testing.Test) {
+	// Cross-verified with Python struct.pack('<f', v)
+	t.Equal(EncodeF32Bits(0.0), 0x00000000 as U32)
+	t.Equal(EncodeF32Bits(1.0), 0x3F800000 as U32)
+	t.Equal(EncodeF32Bits(-1.0), 0xBF800000 as U32)
+	t.Equal(EncodeF32Bits(0.5), 0x3F000000 as U32)
+	t.Equal(EncodeF32Bits(-0.25), 0xBE800000 as U32)
+	t.Equal(EncodeF32Bits(0.125), 0x3E000000 as U32)
+	t.Equal(EncodeF32Bits(0.375), 0x3EC00000 as U32)
+	// Subnormal 1e-40 => 0x000116c2
+	t.Equal(EncodeF32Bits(1e-40), 0x000116C2 as U32)
+
+	AssertNear(t, DecodeF32Bits(0x3F800000 as U32), 1.0, 1e-15, "f32 1.0")
+	AssertNear(t, DecodeF32Bits(0xBF800000 as U32), -1.0, 1e-15, "f32 -1.0")
+	AssertNear(t, DecodeF32Bits(0x3EC00000 as U32), 0.375, 1e-15, "f32 0.375")
+	let sub = DecodeF32Bits(0x000116C2 as U32)
+	AssertNear(t, sub, 1e-40, 1e-45, "f32 subnormal")
+	t.Equal(EncodeF32Bits(sub), 0x000116C2 as U32)
+}
+
+@Test
+fun TestWavPythonGoldenBitExact(t: ^testing.Test) {
+	// Python wave 8-bit mono (8000 Hz, raw bytes [0, 64, 128, 192, 255])
+	let golden8 = BytesFromHex("524946462a00000057415645666d74201000000001000100401f0000401f0000010008006461746105000000004080c0ff00")
+	let dec8 = match DecodeWav(golden8) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(dec8.sampleRate, 8000)
+	t.Equal(dec8.channels, 1)
+	t.Equal(dec8.FrameCount(), 5)
+	AssertNear(t, dec8.samples[0], -1.0, 1e-12, "wav8[0]")
+	AssertNear(t, dec8.samples[1], -0.5, 1e-12, "wav8[1]")
+	AssertNear(t, dec8.samples[2], 0.0, 1e-12, "wav8[2]")
+	AssertNear(t, dec8.samples[3], 0.5, 1e-12, "wav8[3]")
+	AssertNear(t, dec8.samples[4], 127.0 / 128.0, 1e-12, "wav8[4]")
+	let reenc8 = match EncodeWav8(dec8) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Assert(EqualByteLists(reenc8, golden8), "EncodeWav8 must match Python wave bit-for-bit")
+
+	// Python wave 16-bit stereo (44100 Hz, [-32768, 0, 16384, 32767, -12345, 23456])
+	let golden16 = BytesFromHex("524946463000000057415645666d7420100000000100020044ac000010b1020004001000646174610c000000008000000040ff7fc7cfa05b")
+	let dec16 = match DecodeWav(golden16) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(dec16.sampleRate, 44100)
+	t.Equal(dec16.channels, 2)
+	t.Equal(dec16.FrameCount(), 3)
+	AssertNear(t, dec16.samples[0], -1.0, 1e-12, "wav16[0]")
+	AssertNear(t, dec16.samples[2], 0.5, 1e-12, "wav16[2]")
+	AssertNear(t, dec16.samples[4], -12345.0 / 32768.0, 1e-12, "wav16[4]")
+	AssertNear(t, dec16.samples[5], 23456.0 / 32768.0, 1e-12, "wav16[5]")
+	let reenc16 = match EncodeWav16(dec16) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Assert(EqualByteLists(reenc16, golden16), "EncodeWav16 must match Python wave bit-for-bit")
+
+	// Python wave 24-bit mono (48000 Hz, [-8388608, -123456, 0, 123456, 8388607])
+	let golden24 = BytesFromHex("524946463400000057415645666d7420100000000100010080bb00008032020003001800646174610f000000000080c01dfe00000040e201ffff7f00")
+	let dec24 = match DecodeWav(golden24) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(dec24.sampleRate, 48000)
+	t.Equal(dec24.channels, 1)
+	t.Equal(dec24.FrameCount(), 5)
+	AssertNear(t, dec24.samples[0], -1.0, 1e-12, "wav24[0]")
+	AssertNear(t, dec24.samples[1], -123456.0 / 8388608.0, 1e-12, "wav24[1]")
+	AssertNear(t, dec24.samples[3], 123456.0 / 8388608.0, 1e-12, "wav24[3]")
+	let reenc24 = match EncodeWav24(dec24) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Assert(EqualByteLists(reenc24, golden24), "EncodeWav24 must match Python wave bit-for-bit")
+}
+
+@Test
+fun TestWav32BitFloatAndUnknownChunks(t: ^testing.Test) {
+	let src = AudioBuffer{
+		sampleRate: 48000
+		channels: 2
+		samples: [-1.0, -0.375, 0.0, 0.125, 0.5, 0.75, 1.0, -0.125]
+	}
+
+	// 32-bit PCM round-trip
+	let enc32 = match EncodeWav32(src) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let dec32 = match DecodeWav(enc32) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < src.samples.Len() {
+		AssertNear(t, dec32.samples[i], src.samples[i], 1e-8, "wav32[${i}]")
+		i += 1
+	}
+
+	// 32-bit IEEE float round-trip
+	let encF = match EncodeWav32Float(src) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let infoF = match InspectWav(encF) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(infoF.formatTag, WAV_FORMAT_IEEE_FLOAT)
+	t.Equal(infoF.bitsPerSample, 32)
+	let decF = match DecodeWav(encF) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	var fi: I64 = 0
+	for fi < src.samples.Len() {
+		AssertNear(t, decF.samples[fi], src.samples[fi], 1e-7, "wav32f[${fi}]")
+		fi += 1
+	}
+
+	// Inject JUNK (odd 5 bytes + 1 pad), LIST/INFO (8 bytes), and fact (4 bytes) before data chunk
+	let custom: List[U8] = []
+	// RIFF placeholder
+	PushAscii4(custom, 0x52 as U8, 0x49 as U8, 0x46 as U8, 0x46 as U8)
+	PushLeU32(custom, 0 as U32)
+	PushAscii4(custom, 0x57 as U8, 0x41 as U8, 0x56 as U8, 0x45 as U8)
+	// JUNK chunk (size 5 + 1 pad byte)
+	PushAscii4(custom, 0x4A as U8, 0x55 as U8, 0x4E as U8, 0x4B as U8)
+	PushLeU32(custom, 5 as U32)
+	var j: I64 = 0
+	for j < 6 {
+		custom.Push(0xAA as U8)
+		j += 1
+	}
+	// LIST chunk (8 bytes)
+	PushAscii4(custom, 0x4C as U8, 0x49 as U8, 0x53 as U8, 0x54 as U8)
+	PushLeU32(custom, 8 as U32)
+	PushAscii4(custom, 0x49 as U8, 0x4E as U8, 0x46 as U8, 0x4F as U8)
+	PushLeU32(custom, 0 as U32)
+	// Copy fmt + data from encF (starting at offset 12)
+	// Insert fact chunk between fmt (bytes 12..36) and data (bytes 36..)
+	var k: I64 = 12
+	for k < 36 {
+		custom.Push(encF[k])
+		k += 1
+	}
+	PushAscii4(custom, 0x66 as U8, 0x61 as U8, 0x63 as U8, 0x74 as U8)
+	PushLeU32(custom, 4 as U32)
+	PushLeU32(custom, 4 as U32)
+	for k < encF.Len() {
+		custom.Push(encF[k])
+		k += 1
+	}
+	// Patch RIFF size
+	let rsz = (custom.Len() - 8) as U32
+	custom[4] = (rsz & 0xFF as U32) as U8
+	custom[5] = (rsz >> 8 as U32 & 0xFF as U32) as U8
+	custom[6] = (rsz >> 16 as U32 & 0xFF as U32) as U8
+	custom[7] = (rsz >> 24 as U32 & 0xFF as U32) as U8
+
+	let decCustom = match DecodeWav(custom) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	t.Equal(decCustom.FrameCount(), 4)
+	AssertNear(t, decCustom.samples[1], -0.375, 1e-7, "custom wav float")
+
+	// Strict validation failures
+	AssertAudioErr(t, DecodeWav(BytesFromAscii("NOPE")), "short/invalid magic")
+	let truncated: List[U8] = []
+	var ti: I64 = 0
+	for ti < encF.Len() - 2 {
+		truncated.Push(encF[ti])
+		ti += 1
+	}
+	AssertAudioErr(t, DecodeWav(truncated), "truncated WAV")
+}
+
+// ============================================================================
+// 3. RFC 9639 FLAC Checksums, Independent LPC Golden Vector & Lossless Tests
+// ============================================================================
+
+@Test
+fun TestFlacChecksumsAndMd5(t: ^testing.Test) {
+	let checkBytes = BytesFromAscii("123456789")
+	t.Equal(FlacCrc8(checkBytes, 0, checkBytes.Len()), 0xF4 as U8)
+	t.Equal(FlacCrc16(checkBytes, 0, checkBytes.Len()), 0xFEE8 as U16)
+
+	// RFC 1321 MD5 test vectors
+	t.Equal(HexBytes(FlacMd5([])), "d41d8cd98f00b204e9800998ecf8427e")
+	t.Equal(HexBytes(FlacMd5(BytesFromAscii("abc"))), "900150983cd24fb0d6963f7d28e17f72")
+	t.Equal(HexBytes(FlacMd5(BytesFromAscii("message digest"))), "f96b697d7cb7938d525a2f31aaf161d0")
+	t.Equal(HexBytes(FlacMd5(BytesFromAscii("abcdefghijklmnopqrstuvwxyz"))), "c3fcd3d76192e4007dfb496cca67e13b")
+}
+
+@Test
+fun TestFlacIndependentLpcGoldenVector(t: ^testing.Test) {
+	// Independent RFC 9639 stream constructed in Python containing:
+	// - STREAMINFO with exact MD5 a9f350a23e2a42325f78fc7befcdc55b
+	// - PADDING + APPLICATION metadata blocks
+	// - LPC order 2 (qlpPrec=10, shift=7, coeffs=[192, -64]) + wastedBits=1
+	// - RICE2 (5-bit param) partition 0 + escaped raw signed partition 1
+	// - Exact CRC-8 & CRC-16
+	let flacBytes = BytesFromHex("664c614300000022001000100000000000000ac440f000000010a9f350a23e2a42325f78fc7befcdc55b0100000400000000820000085445535444415441fff86908000f3043806400f127303c0447151517f379ceda637d9500eec9")
+
+	let info = match InspectFlac(flacBytes) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	t.Equal(info.sampleRate, 44100)
+	t.Equal(info.channels, 1)
+	t.Equal(info.bitsPerSample, 16)
+	t.Equal(info.totalSamples, 16)
+	t.Equal(HexBytes(info.md5), "a9f350a23e2a42325f78fc7befcdc55b")
+
+	let decoded = match DecodeFlac(flacBytes) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("DecodeFlac LPC golden failed: " + e.Message())
+			return
+		}
+	}
+
+	let expectedPcm: List[I64] = [200, 240, 260, 272, 278, 282, 284, 280, 270, 250, 220, 180, 130, 70, 0, -80]
+	t.Equal(decoded.FrameCount(), 16)
+	var i: I64 = 0
+	for i < 16 {
+		let gotPcm = math.Round(decoded.samples[i] * 32768.0) as I64
+		t.Equal(gotPcm, expectedPcm[i])
+		i += 1
+	}
+
+	// Verify CRC-8 tampering fails
+	let badCrc8 = CloneByteList(flacBytes)
+	badCrc8[69] = badCrc8[69] ^ 0x01 as U8
+	AssertAudioErr(t, DecodeFlac(badCrc8), "FLAC CRC-8 corruption")
+
+	// Verify CRC-16 tampering fails
+	let badCrc16 = CloneByteList(flacBytes)
+	let lastIdx = badCrc16.Len() - 1
+	badCrc16[lastIdx] = badCrc16[lastIdx] ^ 0x01 as U8
+	AssertAudioErr(t, DecodeFlac(badCrc16), "FLAC CRC-16 corruption")
+
+	// Verify MD5 tampering fails
+	let badMd5 = CloneByteList(flacBytes)
+	badMd5[26] = badMd5[26] ^ 0x01 as U8
+	AssertAudioErr(t, DecodeFlac(badMd5), "FLAC MD5 corruption")
+}
+
+@Test
+fun TestFlacLosslessRoundTripModes(t: ^testing.Test) {
+	// 1. CONSTANT subframe (constant DC offset)
+	let constSamples: List[F64] = []
+	var i: I64 = 0
+	for i < 512 {
+		constSamples.Push(1234.0 / 32768.0)
+		i += 1
+	}
+	let constBuf = AudioBuffer{ sampleRate: 44100; channels: 1; samples: constSamples }
+	let constFlac = match EncodeFlac(constBuf) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Assert(constFlac.Len() < 80, "CONSTANT FLAC should compress 512 samples tightly, got ${constFlac.Len()} bytes")
+	let constDec = match DecodeFlac(constFlac) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(constDec.FrameCount(), 512)
+	var ci: I64 = 0
+	for ci < 512 {
+		AssertNear(t, constDec.samples[ci], constBuf.samples[ci], 0.0, "const exact[${ci}]")
+		ci += 1
+	}
+
+	// 2. Smooth mono sine (FIXED predictor compresses significantly smaller than 2*N raw PCM)
+	let sineRaw = Sine(440.0, 44100, 1024, 0.8)
+	// Quantize to 16-bit grid to verify exact 0-error lossless round-trip
+	let qSamples: List[F64] = []
+	var si: I64 = 0
+	for si < sineRaw.samples.Len() {
+		let q = math.Round(sineRaw.samples[si] * 32768.0)
+		qSamples.Push(q / 32768.0)
+		si += 1
+	}
+	let sineQ = AudioBuffer{ sampleRate: 44100; channels: 1; samples: qSamples }
+	let sineFlac = match EncodeFlac(sineQ) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Assert(sineFlac.Len() < 1500, "FIXED+RICE should compress 2048B sine PCM well, got ${sineFlac.Len()}")
+	let sineDec = match DecodeFlac(sineFlac) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(sineDec.FrameCount(), 1024)
+	var di: I64 = 0
+	for di < 1024 {
+		AssertNear(t, sineDec.samples[di], sineQ.samples[di], 0.0, "sine lossless[${di}]")
+		di += 1
+	}
+
+	// 3. Stereo round-trip across ALL channel assignment modes: MidSide, Independent, LeftSide, RightSide, Auto
+	let leftTone = Sine(330.0, 48000, 300, 0.6)
+	let rightTone = Sine(330.0, 48000, 300, 0.55)
+	let stereoSamples: List[F64] = []
+	var st: I64 = 0
+	for st < 300 {
+		let lq = math.Round(leftTone.samples[st] * 32768.0) / 32768.0
+		let rq = math.Round((rightTone.samples[st] + 0.02 * math.Sin(st as F64)) * 32768.0) / 32768.0
+		stereoSamples.Push(lq)
+		stereoSamples.Push(rq)
+		st += 1
+	}
+	let stereoBuf = AudioBuffer{ sampleRate: 48000; channels: 2; samples: stereoSamples }
+
+	let modes: List[FlacStereoMode] = [.Auto, .Independent, .LeftSide, .RightSide, .MidSide]
+	var mi: I64 = 0
+	for mi < modes.Len() {
+		let enc = match EncodeFlacWithOptions(stereoBuf, FlacEncodeOptions{ bitsPerSample: 16; blockSize: 128; stereoMode: modes[mi] }) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("stereo mode encode failed: " + e.Message())
+				return
+			}
+		}
+		let dec = match DecodeFlac(enc) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("stereo mode decode failed: " + e.Message())
+				return
+			}
+		}
+		t.Equal(dec.channels, 2)
+		t.Equal(dec.FrameCount(), 300)
+		var idx: I64 = 0
+		for idx < stereoSamples.Len() {
+			AssertNear(t, dec.samples[idx], stereoSamples[idx], 0.0, "stereo mode lossless")
+			idx += 1
+		}
+		mi += 1
+	}
+
+	// 4. White noise (exercises VERBATIM fallback & multi-frame coding) + 8-bit and 24-bit round-trip
+	let noise = WhiteNoise(22050, 500, 0.9, 42 as U64)
+	let noise8 = match EncodeFlacWithOptions(noise, FlacEncodeOptions{ bitsPerSample: 8; blockSize: 192 }) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let dec8 = match DecodeFlac(noise8) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(dec8.FrameCount(), 500)
+	t.Equal(dec8.sampleRate, 22050)
+
+	let noise24 = match EncodeFlacWithOptions(noise, FlacEncodeOptions{ bitsPerSample: 24; blockSize: 256 }) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	let dec24 = match DecodeFlac(noise24) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	t.Equal(dec24.FrameCount(), 500)
+	var ni: I64 = 0
+	for ni < 500 {
+		AssertNear(t, dec24.samples[ni], noise.samples[ni], 2e-7, "flac24 noise[${ni}]")
+		ni += 1
+	}
+}
+
+@Test
+fun TestFlacMultiFrameAndEdgeCases(t: ^testing.Test) {
+	// Multi-frame stream with 5000 frames (4096 + 904 frames) at non-standard sample rate 11025 Hz
+	let raw = Sweep(220.0, 880.0, 11025, 5000, 0.7)
+	let qSamples: List[F64] = []
+	var i: I64 = 0
+	for i < 5000 {
+		qSamples.Push(math.Round(raw.samples[i] * 32768.0) / 32768.0)
+		i += 1
+	}
+	let src = AudioBuffer{ sampleRate: 11025; channels: 1; samples: qSamples }
+	let flac = match EncodeFlac(src) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let info = match InspectFlac(flac) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(info.sampleRate, 11025)
+	t.Equal(info.totalSamples, 5000)
+	t.Assert(info.minFrameSize > 0 && info.maxFrameSize >= info.minFrameSize, "STREAMINFO frame sizes populated")
+
+	let dec = match DecodeFlac(flac) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	t.Equal(dec.sampleRate, 11025)
+	t.Equal(dec.FrameCount(), 5000)
+	var k: I64 = 0
+	for k < 5000 {
+		AssertNear(t, dec.samples[k], qSamples[k], 0.0, "multiframe exact[${k}]")
+		k += 1
+	}
+
+	// Empty 0-frame FLAC round-trip
+	let empty = AudioBuffer{ sampleRate: 44100; channels: 2; samples: [] }
+	let emptyFlac = match EncodeFlac(empty) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let emptyDec = match DecodeFlac(emptyFlac) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(emptyDec.FrameCount(), 0)
+	t.Equal(emptyDec.channels, 2)
+}
+
+// ============================================================================
+// 4. RFC 3533 Ogg Container Codec Tests
+// ============================================================================
+
+@Test
+fun TestOggCrc32AndGoldenPage(t: ^testing.Test) {
+	// Non-reflected polynomial 0x04C11DB7 check value on "123456789"
+	t.Equal(OggCrc32(BytesFromAscii("123456789")), 0x89A1897F as U32)
+
+	// Cross-verified with independent Python RFC 3533 page encoder
+	let goldenPage = BytesFromHex("4f676753000640e201000000000078563412000000001f026d0d010968656c6c6f206f6767")
+	let pages = match DecodeOggPages(goldenPage) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(pages.Len(), 1)
+	let p = pages[0]
+	t.Assert(p.IsBos(), "BOS flag")
+	t.Assert(p.IsEos(), "EOS flag")
+	t.Assert(!p.IsContinued(), "not continued")
+	t.Equal(p.granulePosition, 123456)
+	t.Equal(p.serialNumber, 0x12345678 as U32)
+	t.Equal(p.sequenceNumber, 0 as U32)
+	t.Equal(p.crcChecksum, 0x0D6D021F as U32)
+	t.Assert(EqualByteLists(p.body, BytesFromAscii("hello ogg")), "page body matches")
+
+	let reenc = match EncodeOggPage(p) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	t.Assert(EqualByteLists(reenc, goldenPage), "EncodeOggPage must match golden bytes bit-for-bit")
+
+	// Tampering with 1 byte must trigger CRC-32 mismatch
+	let bad = CloneByteList(goldenPage)
+	bad[bad.Len() - 1] = bad[bad.Len() - 1] ^ 0x01 as U8
+	AssertAudioErr(t, DecodeOggPages(bad), "Ogg CRC-32 corruption")
+}
+
+@Test
+fun TestOggMultiPagePacketStream(t: ^testing.Test) {
+	var writer = NewOggPacketStream(0xCAFEBABE as U32)
+
+	let pktBos = BytesFromAscii("OpusHead-header-packet")
+	let pktEmpty: List[U8] = []
+	// Exact 255-byte boundary packet (requires [255, 0] lacing!)
+	let pkt255: List[U8] = []
+	var i: I64 = 0
+	for i < 255 {
+		pkt255.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	// 1000-byte packet (>255B multi-segment)
+	let pkt1000: List[U8] = []
+	i = 0
+	for i < 1000 {
+		pkt1000.Push((i * 7 + 3 & 0xFF) as U8)
+		i += 1
+	}
+	// 140000-byte packet spanning 3 Ogg pages (>2 * 65025B), guaranteeing an interior
+	// continuation page with no completed packets (RFC 3533 granulePosition == -1)!
+	let pktBig: List[U8] = []
+	i = 0
+	for i < 140000 {
+		pktBig.Push((i * 13 + 11 & 0xFF) as U8)
+		i += 1
+	}
+	let pktEos = BytesFromAscii("final-eos-packet")
+
+	match writer.WritePacket(pktBos, 0, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	match writer.WritePacket(pktEmpty, 100, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	match writer.WritePacket(pkt255, 200, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	match writer.WritePacket(pkt1000, 300, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	match writer.WritePacket(pktBig, 4000, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	// Flush page boundary so pktBig carries its own page granulePosition (4000)
+	writer.Flush()
+	match writer.WritePacket(pktEos, 5000, true) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	let wire = match writer.Encode() {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	var reader = match DecodeOggPacketStream(wire) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	let pages = reader.Pages()
+	t.Assert(pages.Len() >= 3, "70000B packet must span multiple Ogg pages")
+	t.Assert(pages[0].IsBos(), "first page has BOS")
+	t.Assert(pages[pages.Len() - 1].IsEos(), "last page has EOS")
+
+	// Verify at least one page has CONTINUED flag and intermediate granule == -1
+	var sawContinued = false
+	var sawNegOneGranule = false
+	var pi: I64 = 0
+	for pi < pages.Len() {
+		if pages[pi].IsContinued() {
+			sawContinued = true
+		}
+		if pages[pi].granulePosition == -1 {
+			sawNegOneGranule = true
+		}
+		t.Equal(pages[pi].sequenceNumber, pi as U32)
+		pi += 1
+	}
+	t.Assert(sawContinued, "expected CONTINUED page for 70000B packet")
+	t.Assert(sawNegOneGranule, "expected granulePosition == -1 on incomplete multi-page packet")
+
+	let pkts = reader.Packets()
+	t.Equal(pkts.Len(), 6)
+	t.Assert(pkts[0].bos, "pkt 0 is BOS")
+	t.Assert(EqualByteLists(pkts[0].data, pktBos), "pkt 0 payload")
+	t.Assert(EqualByteLists(pkts[1].data, pktEmpty), "pkt 1 empty payload")
+	t.Assert(EqualByteLists(pkts[2].data, pkt255), "pkt 2 255B payload")
+	t.Assert(EqualByteLists(pkts[3].data, pkt1000), "pkt 3 1000B payload")
+	t.Equal(pkts[3].granulePosition, 300)
+	t.Assert(EqualByteLists(pkts[4].data, pktBig), "pkt 4 140000B spanned payload")
+	t.Equal(pkts[4].granulePosition, 4000)
+	t.Assert(pkts[5].eos, "pkt 5 is EOS")
+	t.Assert(EqualByteLists(pkts[5].data, pktEos), "pkt 5 payload")
+	t.Equal(pkts[5].granulePosition, 5000)
+
+	// Verify streaming ReadPacket cursor
+	var count: I64 = 0
+	for true {
+		match reader.ReadPacket() {
+			.Some(_) => {
+				count += 1
+			}
+			.None => break
+		}
+	}
+	t.Equal(count, 6)
+}
+
+// ============================================================================
+// 5. DSP Pipeline Tests (Generators, ADSR, FFT/IFFT, Biquad, Resampler, FX)
+// ============================================================================
+
+@Test
+fun TestDspGeneratorsAndAdsr(t: ^testing.Test) {
+	let sr: I64 = 8000
+	let n: I64 = 800
+	let sinBuf = Sine(200.0, sr, n, 0.8)
+	AssertNear(t, Peak(sinBuf), 0.8, 1e-6, "sine peak")
+	AssertNear(t, Rms(sinBuf), 0.8 / math.SQRT2, 1e-3, "sine rms")
+
+	let sqBuf = Square(200.0, sr, n, 0.5)
+	AssertNear(t, Peak(sqBuf), 0.5, 1e-12, "square peak")
+	AssertNear(t, Rms(sqBuf), 0.5, 1e-12, "square rms")
+
+	let sawBuf = Sawtooth(200.0, sr, n, 0.75)
+	t.Assert(Peak(sawBuf) <= 0.75 + 1e-12, "sawtooth bounded")
+	t.Assert(Rms(sawBuf) > 0.35, "sawtooth energy")
+
+	let triBuf = Triangle(200.0, sr, n, 1.0)
+	AssertNear(t, Peak(triBuf), 1.0, 1e-12, "triangle peak")
+	AssertNear(t, Rms(triBuf), 1.0 / math.Sqrt(3.0), 1e-2, "triangle rms")
+
+	let wn1 = WhiteNoise(sr, 256, 0.5, 12345 as U64)
+	let wn2 = WhiteNoise(sr, 256, 0.5, 12345 as U64)
+	t.Assert(Peak(wn1) <= 0.5, "white noise bounded")
+	AssertNear(t, wn1.samples[42], wn2.samples[42], 0.0, "white noise deterministic")
+
+	let sw = Sweep(100.0, 1000.0, sr, n, 0.9)
+	AssertNear(t, Peak(sw), 0.9, 1e-2, "sweep peak")
+
+	// ADSR envelope shape verification
+	let env = NewAdsr(0.1, 0.1, 0.5, 0.2)
+	AssertNear(t, env.GainAt(0.0, 0.5), 0.0, 1e-12, "adsr start")
+	AssertNear(t, env.GainAt(0.05, 0.5), 0.5, 1e-12, "adsr mid-attack")
+	AssertNear(t, env.GainAt(0.1, 0.5), 1.0, 1e-12, "adsr peak")
+	AssertNear(t, env.GainAt(0.15, 0.5), 0.75, 1e-12, "adsr mid-decay")
+	AssertNear(t, env.GainAt(0.3, 0.5), 0.5, 1e-12, "adsr sustain")
+	AssertNear(t, env.GainAt(0.6, 0.5), 0.25, 1e-12, "adsr mid-release")
+	AssertNear(t, env.GainAt(0.75, 0.5), 0.0, 1e-12, "adsr post-release")
+
+	// Apply ADSR to unit DC buffer
+	let dcSamples: List[F64] = []
+	var i: I64 = 0
+	for i < 800 {
+		dcSamples.Push(1.0)
+		i += 1
+	}
+	let dc = AudioBuffer{ sampleRate: 1000; channels: 1; samples: dcSamples }
+	let shaped = ApplyAdsr(dc, env, 0.5)
+	AssertNear(t, shaped.samples[0], 0.0, 1e-12, "shaped start")
+	AssertNear(t, shaped.samples[100], 1.0, 1e-12, "shaped peak")
+	AssertNear(t, shaped.samples[300], 0.5, 1e-12, "shaped sustain")
+	AssertNear(t, shaped.samples[600], 0.25, 1e-12, "shaped release")
+	AssertNear(t, shaped.samples[750], 0.0, 1e-12, "shaped end")
+}
+
+@Test
+fun TestDspFftAndFrequencyPeak(t: ^testing.Test) {
+	// 1. FFT -> IFFT exact round-trip on arbitrary complex vector (N = 64)
+	let input: List[Complex] = []
+	var i: I64 = 0
+	for i < 64 {
+		let f = i as F64
+		input.Push(Complex{
+			re: math.Sin(0.3 * f) + 0.5 * math.Cos(1.1 * f)
+			im: math.Cos(0.7 * f)
+		})
+		i += 1
+	}
+	let spec = match Fft(input) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let recon = match Ifft(spec) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	var k: I64 = 0
+	for k < 64 {
+		AssertNear(t, recon[k].re, input[k].re, 1e-11, "ifft re[${k}]")
+		AssertNear(t, recon[k].im, input[k].im, 1e-11, "ifft im[${k}]")
+		k += 1
+	}
+
+	// 2. 440 Hz sine wave peak bin verification:
+	//    At sampleRate = 8192 Hz, N = 1024 => bin resolution = 8 Hz => 440 / 8 = exact bin 55!
+	let sine440 = Sine(440.0, 8192, 1024, 1.0)
+	let mags = match MagnitudeSpectrum(sine440.samples) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(mags.Len(), 513)
+	t.Equal(FindPeakBin(mags), 55)
+	AssertNear(t, mags[55], 512.0, 1e-6, "440 Hz exact bin amplitude N/2")
+
+	// Also verify 440 Hz at 44100 Hz with N = 4096 + HannWindow => nearest bin round(440*4096/44100) = 41
+	let sine44100 = Sine(440.0, 44100, 4096, 1.0)
+	let mags441 = match MagnitudeSpectrum(HannWindow(sine44100.samples)) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(FindPeakBin(mags441), 41)
+
+	// Non-power-of-2 length rejected
+	AssertAudioErr(t, MagnitudeSpectrum([0.0, 1.0, 0.0]), "non-power-of-2 FFT")
+}
+
+@Test
+fun TestDspBiquadFrequencyResponse(t: ^testing.Test) {
+	let sr: I64 = 44100
+	let n: I64 = 4410
+	let lowTone = Sine(150.0, sr, n, 1.0)
+	let midTone = Sine(1000.0, sr, n, 1.0)
+	let highTone = Sine(6000.0, sr, n, 1.0)
+
+	// Discard first 441 frames of transient when measuring steady-state RMS
+	let lp = LowPass(sr as F64, 500.0, 0.70710678)
+	let lpLow = match lp.Process(lowTone).Trim(441, n) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let lpHigh = match lp.Process(highTone).Trim(441, n) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let lpLowRatio = Rms(lpLow) / Rms(lowTone)
+	let lpHighRatio = Rms(lpHigh) / Rms(highTone)
+	t.Assert(lpLowRatio > 0.90, "LowPass should pass 150 Hz, got ratio ${lpLowRatio}")
+	t.Assert(lpHighRatio < 0.03, "LowPass should strongly attenuate 6000 Hz, got ratio ${lpHighRatio}")
+
+	let hp = HighPass(sr as F64, 2000.0, 0.70710678)
+	let hpLow = match hp.Process(lowTone).Trim(441, n) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let hpHigh = match hp.Process(highTone).Trim(441, n) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Assert(Rms(hpLow) / Rms(lowTone) < 0.03, "HighPass should attenuate 150 Hz")
+	t.Assert(Rms(hpHigh) / Rms(highTone) > 0.90, "HighPass should pass 6000 Hz")
+
+	let bp = BandPass(sr as F64, 1000.0, 2.0)
+	let bpLow = match bp.Process(lowTone).Trim(441, n) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let bpMid = match bp.Process(midTone).Trim(441, n) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let bpHigh = match bp.Process(highTone).Trim(441, n) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Assert(Rms(bpMid) > 0.60, "BandPass should pass center 1000 Hz")
+	t.Assert(Rms(bpLow) < 0.20, "BandPass should attenuate 150 Hz")
+	t.Assert(Rms(bpHigh) < 0.20, "BandPass should attenuate 6000 Hz")
+
+	let nt = Notch(sr as F64, 1000.0, 4.0)
+	let ntMid = match nt.Process(midTone).Trim(882, n) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let ntLow = match nt.Process(lowTone).Trim(882, n) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Assert(Rms(ntMid) < 0.05, "Notch should reject 1000 Hz")
+	t.Assert(Rms(ntLow) > 0.65, "Notch should pass 150 Hz")
+
+	let eq = PeakingEq(sr as F64, 1000.0, 2.0, 6.0)
+	let eqMid = match eq.Process(midTone).Trim(441, n) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let eqRatio = Rms(eqMid) / Rms(midTone)
+	AssertNear(t, eqRatio, math.Pow(10.0, 6.0 / 20.0), 0.05, "PeakingEq +6dB boost")
+}
+
+@Test
+fun TestDspResamplerAndEffects(t: ^testing.Test) {
+	// 1. Resample 440 Hz sine from 8192 Hz -> 16384 Hz (linear & windowed-sinc)
+	let src = Sine(440.0, 8192, 512, 1.0)
+	let upLin = match ResampleLinear(src, 16384) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(upLin.sampleRate, 16384)
+	t.Equal(upLin.FrameCount(), 1024)
+	AssertNear(t, DurationSeconds(upLin), DurationSeconds(src), 1e-6, "linear upsample duration")
+	let magsLin = match MagnitudeSpectrum(upLin.samples) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	// At 16384 Hz with N=1024, bin spacing = 16 Hz => 440 / 16 = 27.5 (bins 27 or 28)
+	let peakLin = FindPeakBin(magsLin)
+	t.Assert(peakLin == 27 || peakLin == 28, "linear upsample preserved pitch, got bin ${peakLin}")
+
+	// Windowed-sinc downsample 16384 Hz -> 8192 Hz (exact 440 Hz bin 55 at N=1024)
+	let srcHi = Sine(440.0, 16384, 2048, 1.0)
+	let downSinc = match ResampleSinc(srcHi, 8192, 8) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(downSinc.sampleRate, 8192)
+	t.Equal(downSinc.FrameCount(), 1024)
+	AssertNear(t, DurationSeconds(downSinc), DurationSeconds(srcHi), 1e-6, "sinc downsample duration")
+	let magsSinc = match MagnitudeSpectrum(downSinc.samples) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(FindPeakBin(magsSinc), 55)
+
+	// 2. Delay / Echo on unit impulse
+	let impSamples: List[F64] = []
+	var i: I64 = 0
+	for i < 40 {
+		impSamples.Push(if i == 0 { 1.0 } else { 0.0 })
+		i += 1
+	}
+	let imp = AudioBuffer{ sampleRate: 100; channels: 1; samples: impSamples }
+	// delay = 0.1s = 10 frames, feedback = 0.5, wet = 0.5
+	let echoed = Delay(imp, 0.1, 0.5, 0.5)
+	AssertNear(t, echoed.samples[0], 0.5, 1e-12, "dry impulse")
+	AssertNear(t, echoed.samples[10], 0.5, 1e-12, "first echo")
+	AssertNear(t, echoed.samples[20], 0.25, 1e-12, "second echo")
+	AssertNear(t, echoed.samples[30], 0.125, 1e-12, "third echo")
+
+	// 3. SoftClip & Limiter
+	let loud = Sine(440.0, 8000, 400, 2.5)
+	let clipped = SoftClip(loud, 2.0)
+	t.Assert(Peak(clipped) < Peak(loud), "SoftClip reduces overdriven peak")
+	t.Assert(Peak(clipped) <= 1.05, "SoftClip smoothly saturates")
+
+	let limited = Limiter(loud, 0.5, 0.01)
+	t.Assert(Peak(limited) <= 0.5 + 1e-6, "Limiter caps peak at threshold 0.5, got ${Peak(limited)}")
+}

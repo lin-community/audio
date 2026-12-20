@@ -1,0 +1,473 @@
+//! Pure-Lin RFC 3533 Ogg container codec (OggS pages, non-reflected CRC-32, and multi-page packet streams).
+
+/// Ogg page header flag indicating a continued packet from the previous page (`0x01`).
+pub const OGG_FLAG_CONTINUED: U8 = 0x01 as U8
+
+/// Ogg page header flag indicating the first page (Beginning Of Stream) of a logical bitstream (`0x02`).
+pub const OGG_FLAG_BOS: U8 = 0x02 as U8
+
+/// Ogg page header flag indicating the last page (End Of Stream) of a logical bitstream (`0x04`).
+pub const OGG_FLAG_EOS: U8 = 0x04 as U8
+
+/// Computes the RFC 3533 OggS CRC-32 (non-reflected polynomial `0x04C11DB7`, init `0`, final XOR `0`).
+pub fun OggCrc32(data: List[U8]) -> U32 {
+	OggCrc32Range(data, 0, data.Len(), -1)
+}
+
+fun OggCrc32Range(data: List[U8], start: I64, endExclusive: I64, zeroOffset: I64) -> U32 {
+	var crc: U32 = 0 as U32
+	var i = start
+	for i < endExclusive {
+		let b = if zeroOffset >= 0 && i >= zeroOffset && i < zeroOffset + 4 { 0 as U32 } else { data[i] as U32 }
+		crc = crc ^ b << 24 as U32
+		var bit: I64 = 0
+		for bit < 8 {
+			if crc & 0x80000000 as U32 != 0 as U32 {
+				crc = crc << 1 as U32 ^ 0x04C11DB7 as U32
+			} else {
+				crc = crc << 1 as U32
+			}
+			bit += 1
+		}
+		i += 1
+	}
+	crc
+}
+
+/// Decoded RFC 3533 Ogg page.
+pub struct OggPage {
+	pub version: U8
+	pub headerType: U8
+	pub granulePosition: I64
+	pub serialNumber: U32
+	pub sequenceNumber: U32
+	pub crcChecksum: U32
+	pub segmentTable: List[U8]
+	pub body: List[U8]
+}
+
+def OggPage {
+	/// Returns `true` if the `CONTINUED` flag (`0x01`) is set.
+	pub fun IsContinued(self) -> Bool {
+		self.headerType as I64 & 0x01 != 0
+	}
+
+	/// Returns `true` if the `BOS` (Beginning Of Stream) flag (`0x02`) is set.
+
+	pub fun IsBos(self) -> Bool {
+		self.headerType as I64 & 0x02 != 0
+	}
+
+	/// Returns `true` if the `EOS` (End Of Stream) flag (`0x04`) is set.
+
+	pub fun IsEos(self) -> Bool {
+		self.headerType as I64 & 0x04 != 0
+	}
+
+	/// Serializes this page into RFC 3533 wire bytes with a computed CRC-32 checksum.
+
+	pub fun Encode(self) -> List[U8] ! AudioError {
+		EncodeOggPage(self)
+	}
+}
+
+/// Encodes a single `OggPage` into RFC 3533 `OggS` wire format with a freshly computed CRC-32.
+pub fun EncodeOggPage(page: OggPage) -> List[U8] ! AudioError {
+	if page.version != 0 as U8 {
+		return .Err(.InvalidParameter("Ogg page version must be 0"))
+	}
+	if page.segmentTable.Len() > 255 {
+		return .Err(.InvalidParameter("Ogg page segment count exceeds 255"))
+	}
+	var expectedBody: I64 = 0
+	var s: I64 = 0
+	for s < page.segmentTable.Len() {
+		expectedBody += page.segmentTable[s] as I64
+		s += 1
+	}
+	if expectedBody != page.body.Len() {
+		return .Err(.InvalidParameter("Ogg page segment table sum ${expectedBody} mismatches body length ${page.body.Len()}"))
+	}
+
+	let out: List[U8] = []
+	// Capture pattern "OggS"
+	PushAscii4(out, 0x4F as U8, 0x67 as U8, 0x67 as U8, 0x53 as U8)
+	out.Push(page.version)
+	out.Push(page.headerType)
+	PushLeU64(out, page.granulePosition as U64)
+	PushLeU32(out, page.serialNumber)
+	PushLeU32(out, page.sequenceNumber)
+	// Placeholder for CRC-32 (bytes 22..26)
+	PushLeU32(out, 0 as U32)
+	out.Push(page.segmentTable.Len() as U8)
+
+	var i: I64 = 0
+	for i < page.segmentTable.Len() {
+		out.Push(page.segmentTable[i])
+		i += 1
+	}
+	var j: I64 = 0
+	for j < page.body.Len() {
+		out.Push(page.body[j])
+		j += 1
+	}
+
+	let crc = OggCrc32(out)
+	out[22] = (crc & 0xFF as U32) as U8
+	out[23] = (crc >> 8 as U32 & 0xFF as U32) as U8
+	out[24] = (crc >> 16 as U32 & 0xFF as U32) as U8
+	out[25] = (crc >> 24 as U32 & 0xFF as U32) as U8
+	.Ok(out)
+}
+
+/// Decodes a single RFC 3533 `OggPage` starting at byte `offset`, returning `(page, nextOffset)`.
+pub fun DecodeOggPageAt(data: List[U8], offset: I64) -> struct(OggPage, I64) ! AudioError {
+	if offset < 0 || offset + 27 > data.Len() {
+		return .Err(.UnexpectedEof("Ogg page header"))
+	}
+	if !MatchAscii4(data, offset, 0x4F as U8, 0x67 as U8, 0x67 as U8, 0x53 as U8) {
+		return .Err(.InvalidHeader("missing OggS capture pattern"))
+	}
+	let version = data[offset + 4]
+	if version != 0 as U8 {
+		return .Err(.UnsupportedFormat("unsupported Ogg page version ${version as I64}"))
+	}
+	let headerType = data[offset + 5]
+	let granule = ReadLeI64(data, offset + 6)
+	let serial = ReadLeU32(data, offset + 14)
+	let seq = ReadLeU32(data, offset + 18)
+	let expectedCrc = ReadLeU32(data, offset + 22)
+	let numSegments = data[offset + 26] as I64
+
+	let segStart = offset + 27
+	let bodyStart = segStart + numSegments
+	if bodyStart > data.Len() {
+		return .Err(.UnexpectedEof("Ogg page segment table"))
+	}
+
+	let segTable: List[U8] = []
+	var bodyLen: I64 = 0
+	var s: I64 = 0
+	for s < numSegments {
+		let l = data[segStart + s]
+		segTable.Push(l)
+		bodyLen += l as I64
+		s += 1
+	}
+
+	let pageEnd = bodyStart + bodyLen
+	if pageEnd > data.Len() { return .Err(.UnexpectedEof("Ogg page body")) }
+
+	let actualCrc = OggCrc32Range(data, offset, pageEnd, offset + 22)
+	if actualCrc != expectedCrc {
+		return .Err(.ChecksumMismatch("Ogg page CRC-32 mismatch: expected 0x" + HexU32(expectedCrc) + ", got 0x" + HexU32(actualCrc)))
+	}
+
+	let body: List[U8] = []
+	var bi = bodyStart
+	for bi < pageEnd {
+		body.Push(data[bi])
+		bi += 1
+	}
+
+	let page = OggPage{
+		version: version
+		headerType: headerType
+		granulePosition: granule
+		serialNumber: serial
+		sequenceNumber: seq
+		crcChecksum: expectedCrc
+		segmentTable: segTable
+		body: body
+	}
+	.Ok(.(page, pageEnd))
+}
+
+/// Decodes all consecutive RFC 3533 `OggPage`s in `data`.
+pub fun DecodeOggPages(data: List[U8]) -> List[OggPage] ! AudioError {
+	let pages: List[OggPage] = []
+	var pos: I64 = 0
+	for pos < data.Len() {
+		let pair = match DecodeOggPageAt(data, pos) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		pages.Push(pair.0)
+		pos = pair.1
+	}
+	.Ok(pages)
+}
+
+/// A logical packet reconstructed from or written to an Ogg bitstream.
+pub struct OggPacket {
+	pub data: List[U8]
+	pub granulePosition: I64
+	pub bos: Bool
+	pub eos: Bool
+	pub serialNumber: U32
+}
+
+/// Stateful RFC 3533 Ogg logical packet stream reader and writer.
+///
+/// Supports multi-page packet spanning (`>255` bytes and `>65025` bytes), exact
+/// 255-byte boundary lacing, granule positions, and BOS/EOS/CONTINUED framing.
+pub struct OggPacketStream {
+	pub serialNumber: U32
+	pages: List[OggPage]
+	packets: List[OggPacket]
+	readCursor: I64
+	nextSequence: U32
+	pendingSegments: List[U8]
+	pendingBody: List[U8]
+	pendingContinued: Bool
+	pendingGranule: I64
+	pendingHasCompleted: Bool
+	isFirstPage: Bool
+	closed: Bool
+}
+
+/// Creates a new `OggPacketStream` writer for the given logical `serialNumber`.
+pub fun NewOggPacketStream(serialNumber: U32) -> OggPacketStream {
+	OggPacketStream{
+		serialNumber: serialNumber
+		pages: []
+		packets: []
+		readCursor: 0
+		nextSequence: 0 as U32
+		pendingSegments: []
+		pendingBody: []
+		pendingContinued: false
+		pendingGranule: -1
+		pendingHasCompleted: false
+		isFirstPage: true
+		closed: false
+	}
+}
+
+/// Decodes an Ogg byte stream into an `OggPacketStream` ready for packet iteration.
+pub fun DecodeOggPacketStream(data: List[U8]) -> OggPacketStream ! AudioError {
+	let pages = match DecodeOggPages(data) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if pages.Len() == 0 { return .Ok(NewOggPacketStream(0 as U32)) }
+
+	let serial = pages[0].serialNumber
+	let packets: List[OggPacket] = []
+	var curBuf: List[U8] = []
+	var packetStartedOnBos = false
+	var inPacket = false
+
+	var pi: I64 = 0
+	for pi < pages.Len() {
+		let page = pages[pi]
+		if page.IsContinued() && !inPacket {
+			return .Err(.CorruptData("Ogg page marked CONTINUED without an open packet"))
+		}
+		if !page.IsContinued() && inPacket {
+			return .Err(.CorruptData("Ogg page missing CONTINUED flag while packet is unfinished"))
+		}
+
+		// Count how many packets finish on this page so EOS attaches to the final packet
+		var completedOnPage: I64 = 0
+		var si: I64 = 0
+		for si < page.segmentTable.Len() {
+			if page.segmentTable[si] as I64 < 255 {
+				completedOnPage += 1
+			}
+			si += 1
+		}
+
+		var bodyOff: I64 = 0
+		var emittedHere: I64 = 0
+		var s: I64 = 0
+		for s < page.segmentTable.Len() {
+			let segLen = page.segmentTable[s] as I64
+			if !inPacket {
+				inPacket = true
+				packetStartedOnBos = page.IsBos() && packets.Len() == 0
+			}
+			var bi: I64 = 0
+			for bi < segLen {
+				curBuf.Push(page.body[bodyOff + bi])
+				bi += 1
+			}
+			bodyOff += segLen
+
+			if segLen < 255 {
+				emittedHere += 1
+				let isLastOnPage = emittedHere == completedOnPage
+				let pkt = OggPacket{
+					data: curBuf
+					granulePosition: if isLastOnPage { page.granulePosition } else { -1 }
+					bos: packetStartedOnBos
+					eos: page.IsEos() && isLastOnPage
+					serialNumber: page.serialNumber
+				}
+				packets.Push(pkt)
+				curBuf = []
+				inPacket = false
+				packetStartedOnBos = false
+			}
+			s += 1
+		}
+		pi += 1
+	}
+
+	if inPacket {
+		return .Err(.UnexpectedEof("unterminated Ogg packet at end of stream"))
+	}
+
+	.Ok(OggPacketStream{
+		serialNumber: serial
+		pages: pages
+		packets: packets
+		readCursor: 0
+		nextSequence: pages.Len() as U32
+		pendingSegments: []
+		pendingBody: []
+		pendingContinued: false
+		pendingGranule: -1
+		pendingHasCompleted: false
+		isFirstPage: false
+		closed: true
+	})
+}
+
+def OggPacketStream {
+	fun EmitPendingPage(var self, markEos: Bool) {
+		if self.pendingSegments.Len() == 0 && !markEos { return }
+		var flags: I64 = 0
+		if self.pendingContinued {
+			flags = flags | 0x01
+		}
+		if self.isFirstPage {
+			flags = flags | 0x02
+		}
+		if markEos {
+			flags = flags | 0x04
+		}
+		let granule = if self.pendingHasCompleted { self.pendingGranule } else { -1 }
+		let page = OggPage{
+			version: 0 as U8
+			headerType: flags as U8
+			granulePosition: granule
+			serialNumber: self.serialNumber
+			sequenceNumber: self.nextSequence
+			crcChecksum: 0 as U32
+			segmentTable: self.pendingSegments
+			body: self.pendingBody
+		}
+		self.pages.Push(page)
+		self.nextSequence = self.nextSequence + 1 as U32
+		self.pendingSegments = []
+		self.pendingBody = []
+		self.pendingContinued = false
+		self.pendingGranule = -1
+		self.pendingHasCompleted = false
+		self.isFirstPage = false
+	}
+
+	/// Appends a logical packet to the stream, automatically spanning pages if needed.
+
+	pub fun WritePacket(var self, payload: List[U8], granulePosition: I64, eos: Bool) -> Unit ! AudioError {
+		if self.closed {
+			return .Err(.InvalidParameter("cannot write packet after EOS"))
+		}
+		let totalLen = payload.Len()
+		var off: I64 = 0
+		let nFull = totalLen / 255
+		let rem = totalLen % 255
+
+		// Write full 255-byte lacing segments
+		var fi: I64 = 0
+		for fi < nFull {
+			if self.pendingSegments.Len() == 255 {
+				self.EmitPendingPage(false)
+				self.pendingContinued = true
+			}
+			self.pendingSegments.Push(255 as U8)
+			var bi: I64 = 0
+			for bi < 255 {
+				self.pendingBody.Push(payload[off + bi])
+				bi += 1
+			}
+			off += 255
+			fi += 1
+		}
+
+		// Write terminating segment (< 255, possibly 0)
+		if self.pendingSegments.Len() == 255 {
+			self.EmitPendingPage(false)
+			self.pendingContinued = true
+		}
+		self.pendingSegments.Push(rem as U8)
+		var ri: I64 = 0
+		for ri < rem {
+			self.pendingBody.Push(payload[off + ri])
+			ri += 1
+		}
+
+		self.pendingGranule = granulePosition
+		self.pendingHasCompleted = true
+
+		// Flush immediately on BOS page, EOS page, or when segment table is full
+		if self.isFirstPage || eos || self.pendingSegments.Len() == 255 {
+			self.EmitPendingPage(eos)
+		}
+		if eos {
+			self.closed = true
+		}
+		.Ok(.())
+	}
+
+	/// Flushes any buffered segments into an Ogg page.
+
+	pub fun Flush(var self) {
+		if self.pendingSegments.Len() > 0 {
+			self.EmitPendingPage(false)
+		}
+	}
+
+	/// Flushes and encodes all pages in this stream into a complete Ogg byte sequence.
+
+	pub fun Encode(var self) -> List[U8] ! AudioError {
+		self.Flush()
+		let out: List[U8] = []
+		var i: I64 = 0
+		for i < self.pages.Len() {
+			let enc = match EncodeOggPage(self.pages[i]) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			var j: I64 = 0
+			for j < enc.Len() {
+				out.Push(enc[j])
+				j += 1
+			}
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	/// Returns all decoded or framed `OggPage`s in this stream.
+
+	pub fun Pages(self) -> List[OggPage] {
+		self.pages
+	}
+
+	/// Returns the next decoded `OggPacket`, or `.None` when all packets have been read.
+
+	pub fun ReadPacket(var self) -> ?OggPacket {
+		if self.readCursor >= self.packets.Len() { return .None }
+		let pkt = self.packets[self.readCursor]
+		self.readCursor += 1
+		.Some(pkt)
+	}
+
+	/// Returns all decoded packets in this stream.
+
+	pub fun Packets(self) -> List[OggPacket] {
+		self.packets
+	}
+}
