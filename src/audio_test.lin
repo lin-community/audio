@@ -387,7 +387,6 @@ fun TestWav32BitFloatAndUnknownChunks(t: ^testing.Test) {
 	custom[7] = (rsz >> 24 as U32 & 0xFF as U32) as U8
 
 	let decCustom = match DecodeWav(custom) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -437,7 +436,6 @@ fun TestFlacIndependentLpcGoldenVector(t: ^testing.Test) {
 	let flacBytes = BytesFromHex("664c614300000022001000100000000000000ac440f000000010a9f350a23e2a42325f78fc7befcdc55b0100000400000000820000085445535444415441fff86908000f3043806400f127303c0447151517f379ceda637d9500eec9")
 
 	let info = match InspectFlac(flacBytes) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -452,7 +450,6 @@ fun TestFlacIndependentLpcGoldenVector(t: ^testing.Test) {
 	t.Equal(HexBytes(info.md5), "a9f350a23e2a42325f78fc7befcdc55b")
 
 	let decoded = match DecodeFlac(flacBytes) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("DecodeFlac LPC golden failed: " + e.Message())
@@ -612,7 +609,6 @@ fun TestFlacLosslessRoundTripModes(t: ^testing.Test) {
 	t.Equal(dec8.sampleRate, 22050)
 
 	let noise24 = match EncodeFlacWithOptions(noise, FlacEncodeOptions{ bitsPerSample: 24; blockSize: 256 }) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -621,7 +617,6 @@ fun TestFlacLosslessRoundTripModes(t: ^testing.Test) {
 	}
 
 	let dec24 = match DecodeFlac(noise24) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -667,7 +662,6 @@ fun TestFlacMultiFrameAndEdgeCases(t: ^testing.Test) {
 	t.Assert(info.minFrameSize > 0 && info.maxFrameSize >= info.minFrameSize, "STREAMINFO frame sizes populated")
 
 	let dec = match DecodeFlac(flac) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -733,7 +727,6 @@ fun TestOggCrc32AndGoldenPage(t: ^testing.Test) {
 	t.Assert(EqualByteLists(p.body, BytesFromAscii("hello ogg")), "page body matches")
 
 	let reenc = match EncodeOggPage(p) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -825,7 +818,6 @@ fun TestOggMultiPagePacketStream(t: ^testing.Test) {
 	}
 
 	let wire = match writer.Encode() {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -834,7 +826,6 @@ fun TestOggMultiPagePacketStream(t: ^testing.Test) {
 	}
 
 	var reader = match DecodeOggPacketStream(wire) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -1302,7 +1293,6 @@ fun TestWav48kStereoAllFormatsExtensibleAndFloat64(t: ^testing.Test) {
 	let src = AudioBuffer{ sampleRate: 48000; channels: 2; samples: samples }
 
 	let enc16 = match EncodeWav16(src) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -1311,7 +1301,6 @@ fun TestWav48kStereoAllFormatsExtensibleAndFloat64(t: ^testing.Test) {
 	}
 
 	let info16 = match InspectWav(enc16) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -1567,7 +1556,6 @@ fun TestOggVorbisCommentPacketsAndTruncation(t: ^testing.Test) {
 	}
 
 	var reader = match DecodeOggPacketStream(wire) {
-
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -1591,4 +1579,39 @@ fun TestOggVorbisCommentPacketsAndTruncation(t: ^testing.Test) {
 	AssertAudioErr(t, DecodeOggPages(TakeBytesPrefix(wire, 27)), "Ogg truncated segment table")
 	AssertAudioErr(t, DecodeOggPages(TakeBytesPrefix(wire, wire.Len() - 1)), "Ogg truncated body")
 	AssertAudioErr(t, DecodeOggPacketStream(TakeBytesPrefix(wire, 30)), "Ogg stream truncated")
+}
+
+@Test
+fun TestSincResamplerRationalKernelTableAndFallback(t: ^testing.Test) {
+	// AU-1: non-integer rational ratios exercise the precomputed phase kernel table.
+	let src = Sine(440.0, 48000, 2400, 0.9)
+	let down = match ResampleSinc(src, 44100, 8) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(down.sampleRate, 44100)
+	t.Assert(down.FrameCount() >= 2204 && down.FrameCount() <= 2206, "48000->44100 frame count")
+	t.Assert(Peak(down) > 0.7 && Peak(down) <= 1.0, "rational table path preserves sine amplitude")
+	let d1 = DurationSeconds(down)
+	let d0 = DurationSeconds(src)
+	t.Assert(d1 > d0 - 0.001 && d1 < d0 + 0.001, "rational table path preserves duration")
+
+	// Large reduced denominator (>256) exercises the direct per-tap fallback path.
+	let src2 = Sine(440.0, 44100, 882, 0.9)
+	let down2 = match ResampleSinc(src2, 32000, 8) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(down2.sampleRate, 32000)
+	t.Assert(down2.FrameCount() >= 639 && down2.FrameCount() <= 641, "44100->32000 frame count")
+	t.Assert(Peak(down2) > 0.7 && Peak(down2) <= 1.0, "fallback path preserves sine amplitude")
+	let d2 = DurationSeconds(down2)
+	let d0b = DurationSeconds(src2)
+	t.Assert(d2 > d0b - 0.001 && d2 < d0b + 0.001, "fallback path preserves duration")
 }

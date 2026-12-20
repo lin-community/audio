@@ -1,0 +1,87 @@
+//! Concurrent cold-initialization regression tests for lazy DSP/codec tables (AU-1/AU-2).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.testing
+import std.time
+
+@Test
+fun TestLazyTablesConcurrentInitialization(t: ^testing.Test) {
+	// Each table gets a fresh cold slot so parallel test execution cannot interfere with
+	// the shared module caches while still exercising the exact production loader code.
+	let fftSlot = NewFftTwiddleSlotForTest()
+	let oggSlot = NewOggCrc32SlotForTest()
+	let crc8Slot = NewFlacCrc8SlotForTest()
+	let crc16Slot = NewFlacCrc16SlotForTest()
+
+	let workers: I64 = 16
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < workers {
+		let fSlot = fftSlot
+		let oSlot = oggSlot
+		let c8Slot = crc8Slot
+		let c16Slot = crc16Slot
+		let idx = i
+		tasks.Push(spawn {
+			// Sleep so all workers wake together and race on the cold slots.
+			time.SleepMillis(2)
+			var ok = true
+			if !FftTwiddleCheckSlotForTest(fSlot) {
+				ok = false
+			}
+			if !OggCrc32CheckSlotForTest(oSlot) {
+				ok = false
+			}
+			if !FlacCrc8CheckSlotForTest(c8Slot) {
+				ok = false
+			}
+			if !FlacCrc16CheckSlotForTest(c16Slot) {
+				ok = false
+			}
+
+			// Also exercise the shared module path and real DSP/codec callers.
+			let input: List[Complex] = []
+			var k: I64 = 0
+			for k < 64 {
+				input.Push(Complex{ re: (k + idx) as F64 * 0.25; im: 0.0 })
+				k += 1
+			}
+			match Fft(input) {
+				.Ok(spec) => {
+					if spec.Len() != 64 {
+						ok = false
+					}
+				}
+				.Err(_) => {
+					ok = false
+				}
+			}
+			let data: List[U8] = [1u8, 2u8, 3u8, 4u8, 5u8]
+			let crc = OggCrc32(data)
+			let c8 = FlacCrc8(data, 0, data.Len())
+			let c16 = FlacCrc16(data, 0, data.Len())
+			if crc == 0u32 && c8 == 0u8 && c16 == 0u16 {
+				ok = false
+			}
+			if ok {
+				1
+			} else {
+				0
+			}
+		})
+
+		i += 1
+	}
+	var passed: I64 = 0
+	for tk in tasks {
+		passed += tk.Join()
+	}
+	t.Equal(passed, workers)
+
+	// Deterministic table sanity after the race: known checksum check values on "123456789".
+	let check: List[U8] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+	t.Equal(FlacCrc8(check, 0, check.Len()), 0xF4 as U8)
+	t.Equal(FlacCrc16(check, 0, check.Len()), 0xFEE8 as U16)
+	t.Equal(OggCrc32(check), 0x89A1897F as U32)
+}
