@@ -8,24 +8,24 @@ Zero external dependencies, zero FFI (`[pure]`), and cross-target compatible (`n
 
 - **Core Audio Buffer (`src/buffer.lin`)**:
   - `AudioBuffer` (interleaved `F64` samples in `[-1.0, 1.0]`) and structured `AudioError`.
-  - `NewBuffer`, `Silence`, `FrameCount`, `DurationSeconds`, `Peak`, `Rms`, `ToMono`, `ToStereo`, `Trim`, `Concat`, `Mix`, `ApplyGain`, `Normalize`.
+  - `NewBuffer`, `Silence`, `FrameCount`, `DurationSeconds`, `Peak`, `Rms`, `ToMono`, `ToStereo`, `Trim`, `Concat`, `Mix`, `MixInto` (in-place blending), `ApplyGain`, `Normalize`.
 - **RIFF WAVE Codec (`src/wav.lin`)**:
-  - `InspectWav`, `DecodeWav`, `EncodeWav8`, `EncodeWav16`, `EncodeWav24`, `EncodeWav32`, `EncodeWav32Float`.
-  - Supports 8-bit unsigned PCM, 16/24/32-bit signed little-endian PCM, and IEEE 754 32-bit float (`formatTag = 3`), plus `WAVE_FORMAT_EXTENSIBLE`.
-  - Safely skips unknown chunks (`LIST`, `INFO`, `JUNK`, `fact`, etc.) with strict bounds and RIFF word-alignment validation, matching Python stdlib `wave` bit-for-bit.
+  - `InspectWav`, `DecodeWav`, `EncodeWav8`, `EncodeWav16`, `EncodeWav24`, `EncodeWav32`, `EncodeWav32Float`, `EncodeWav64Float`.
+  - Supports 8-bit unsigned PCM, 16/24/32-bit signed little-endian PCM, IEEE 754 32-bit and 64-bit float (`formatTag = 3`), and validated `WAVE_FORMAT_EXTENSIBLE` (cbSize, validBits, standard subformat GUID).
+  - Safely skips unknown chunks (`LIST`, `INFO`, `JUNK`, `fact`, etc.) with strict bounds and RIFF word-alignment validation, matching Python stdlib `wave` bit-for-bit, and rejects unsupported format tags/bit depths explicitly.
 - **RFC 9639 FLAC Lossless Codec (`src/flac.lin`)**:
-  - Exact CRC-8 (`0x07`), CRC-16 (`0x8005`), and RFC 1321 MD5 audio signature (`FlacCrc8`, `FlacCrc16`, `FlacMd5`).
-  - **Decoder (`InspectFlac`, `DecodeFlac`)**: `fLaC` magic, `STREAMINFO` + metadata block skipping, frame header sync (`0x3FFE`), UTF-8 coded frame/sample numbers, Independent/LeftSide/RightSide/MidSide channel decorrelation, all 4 subframe types (`CONSTANT`, `VERBATIM`, `FIXED` orders 0..4, `LPC` arbitrary order with quantized coefficients and shift, wasted bits), `RICE` & `RICE2` (including escaped partitions), and strict CRC-8 / CRC-16 / MD5 verification.
+  - Table-driven CRC-8 (`0x07`), CRC-16 (`0x8005`), and RFC 1321 MD5 audio signature (`FlacCrc8`, `FlacCrc16`, `FlacMd5`), lazily initialized with `core.sync.OnceFlag`.
+  - **Decoder (`InspectFlac`, `DecodeFlac`)**: `fLaC` magic, `STREAMINFO` + metadata block skipping, frame header sync (`0x3FFE`), UTF-8 coded frame/sample numbers, Independent/LeftSide/RightSide/MidSide channel decorrelation, all 4 subframe types (`CONSTANT`, `VERBATIM`, `FIXED` orders 0..4, `LPC` arbitrary order with quantized coefficients and shift, wasted bits), `RICE` & `RICE2` (including escaped partitions), and strict CRC-8 / CRC-16 / MD5 verification. Uses a 64-bit MSB-first prefetched bit reader with leading-zero unary decoding.
   - **Encoder (`EncodeFlac`, `EncodeFlacWithOptions`)**: emits RFC 9639 compliant FLAC files with valid MD5, `CONSTANT` / `FIXED` (0..4) / `VERBATIM` subframes, adaptive `RICE`/`RICE2` partition coding, stereo decorrelation (`Auto` / `Independent` / `MidSide` / `LeftSide` / `RightSide`), and CRC-8/CRC-16 checksums.
 - **RFC 3533 Ogg Container (`src/ogg.lin`)**:
-  - Exact non-reflected OggS CRC-32 (`0x04C11DB7`), `OggPage` encoder/decoder (`EncodeOggPage`, `DecodeOggPageAt`, `DecodeOggPages`) with BOS/EOS/CONTINUED flags, granule positions, segment lacing, and CRC verification.
-  - `OggPacketStream` (`NewOggPacketStream`, `DecodeOggPacketStream`) for multi-page packet framing and reassembly (including `>255B` and `>65025B` packets spanning multiple pages).
+  - Exact non-reflected OggS CRC-32 (`0x04C11DB7`) with a lazily built 256-entry lookup table, `OggPage` encoder/decoder (`EncodeOggPage`, `DecodeOggPageAt`, `DecodeOggPages`) with BOS/EOS/CONTINUED flags, granule positions, segment lacing, and CRC verification.
+  - `OggPacketStream` (`NewOggPacketStream`, `DecodeOggPacketStream`) for multi-page packet framing and reassembly (including `>255B` and `>65025B` packets spanning multiple pages) and single-buffer page encoding.
 - **DSP Pipeline (`src/dsp.lin`)**:
   - Waveform generators: `Sine`, `Square`, `Sawtooth`, `Triangle`, `WhiteNoise`, `Sweep`.
   - Envelope: `AdsrEnvelope` (`NewAdsr`, `ApplyAdsr`).
   - Audio EQ Cookbook Biquad IIR filters: `LowPass`, `HighPass`, `BandPass`, `Notch`, `PeakingEq`.
-  - Resamplers: `ResampleLinear` and anti-aliased Hann-windowed `ResampleSinc`.
-  - Spectral analysis: radix-2 Cooley-Tukey `Fft`, `Ifft`, `MagnitudeSpectrum`, `HannWindow`.
+  - Resamplers: `ResampleLinear` (phase accumulator) and anti-aliased Hann-windowed `ResampleSinc` with reusable per-frame accumulators.
+  - Spectral analysis: radix-2 Cooley-Tukey `Fft`, `Ifft`, `MagnitudeSpectrum`, `HannWindow`, sharing a 4096-point precomputed cosine/sine twiddle table.
   - Effects & dynamics: `Delay`, `SoftClip`, `Limiter`.
 
 ## Installation
@@ -82,13 +82,22 @@ pub fun Main() -> I64 {
 }
 ```
 
+## Benchmarks
+
+```bash
+lin bench . --samples 5 --format table
+```
+
+Benchmark cases cover 4096-point FFT, linear/windowed-sinc resampling, WAV 16-bit stereo encode/decode at 48 kHz, FLAC stereo encode/decode, Ogg CRC-32 / packet encode / decode, and out-of-place/in-place mixing (`src/audio_bench_test.lin`).
+
 ## Development
 
 ```bash
-lin fmt --check
-lin check --deny-warnings
-lin test --no-cache
-lin test --target wasm32-wasi --no-cache
+lin fmt --check .
+lin check --deny-warnings .
+lin test --no-cache .
+lin bench . --samples 5
+lin test --target wasm32-wasi --no-cache .
 ```
 
 ## License
