@@ -1692,6 +1692,73 @@ fun TestFlacMaxBlockSize48kStereoAndErrors(t: ^testing.Test) {
 }
 
 @Test
+fun TestFlacOversizedTotalSamplesAndBlockSizeRejected(t: ^testing.Test) {
+	let base = AudioBuffer{ sampleRate: 8000; channels: 1; samples: [0.0, 0.25, -0.25, 0.5] }
+	let valid = match EncodeFlac(base) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	// 1. Oversized 36-bit STREAMINFO totalSamples (0xF_FFFF_FFFF = 68,719,476,735).
+	let hugeTotal = CloneByteList(valid)
+	hugeTotal[21] = (hugeTotal[21] as I64 & 0xF0 | 0x0F) as U8
+	hugeTotal[22] = 0xFF as U8
+	hugeTotal[23] = 0xFF as U8
+	hugeTotal[24] = 0xFF as U8
+	hugeTotal[25] = 0xFF as U8
+	AssertAudioErr(t, InspectFlac(hugeTotal), "FLAC oversized STREAMINFO totalSamples inspect")
+	AssertAudioErr(t, DecodeFlac(hugeTotal), "FLAC oversized STREAMINFO totalSamples decode")
+
+	// 2. STREAMINFO totalSamples just above FLAC_MAX_TOTAL_SAMPLES is also rejected.
+	let overTotal = CloneByteList(valid)
+	let tooMany = FLAC_MAX_TOTAL_SAMPLES + 1
+	overTotal[21] = (overTotal[21] as I64 & 0xF0 | tooMany >> 32 & 0xF) as U8
+	overTotal[22] = (tooMany >> 24 & 0xFF) as U8
+	overTotal[23] = (tooMany >> 16 & 0xFF) as U8
+	overTotal[24] = (tooMany >> 8 & 0xFF) as U8
+	overTotal[25] = (tooMany & 0xFF) as U8
+	AssertAudioErr(t, InspectFlac(overTotal), "FLAC totalSamples over sample budget inspect")
+	AssertAudioErr(t, DecodeFlac(overTotal), "FLAC totalSamples over sample budget decode")
+
+	// 3. Frame header with bsCode=7 and extra block size bytes 0xFFFF => blockSize 65536 > limit.
+	let badFrame: List[U8] = []
+	var fi: I64 = 0
+	for fi < 42 {
+		badFrame.Push(valid[fi])
+		fi += 1
+	}
+	// sync 0x3FFE | reserved0=0 | blocking=0 | bsCode=7 | srCode=0 | chAssign=0 | ssCode=0 | reserved1=0
+	badFrame.Push(0xFF as U8)
+	badFrame.Push(0xF8 as U8)
+	badFrame.Push(0x70 as U8)
+	badFrame.Push(0x00 as U8)
+	badFrame.Push(0x00 as U8)
+	badFrame.Push(0xFF as U8)
+	badFrame.Push(0xFF as U8)
+	badFrame.Push(0x00 as U8)
+	AssertAudioErr(t, DecodeFlac(badFrame), "FLAC frame blockSize 65536 rejected")
+
+	// 4. Reserved channel assignment (11) is rejected immediately.
+	let badCh: List[U8] = []
+	var ci: I64 = 0
+	for ci < 42 {
+		badCh.Push(valid[ci])
+		ci += 1
+	}
+	// bsCode=1 (192), srCode=0, chAssign=11 (reserved), ssCode=0, reserved1=0
+	badCh.Push(0xFF as U8)
+	badCh.Push(0xF8 as U8)
+	badCh.Push(0x10 as U8)
+	badCh.Push(0xB0 as U8)
+	badCh.Push(0x00 as U8)
+	badCh.Push(0x00 as U8)
+	AssertAudioErr(t, DecodeFlac(badCh), "FLAC reserved channel assignment rejected")
+}
+
+@Test
 fun TestOggVorbisCommentPacketsAndTruncation(t: ^testing.Test) {
 	// Construct a Vorbis-style 3-packet stream: identification (BOS), comment header, audio packets.
 	let ident: List[U8] = []

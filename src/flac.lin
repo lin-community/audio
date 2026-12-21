@@ -51,6 +51,27 @@ const FLAC_CRC8_POLY: I64 = 0x07
 const FLAC_CRC16_POLY: I64 = 0x8005
 const FLAC_UNARY_MAX_RUN: I64 = 1048576
 
+/// Maximum FLAC frame/subframe block size accepted by the decoder (RFC 9639 limit).
+pub const FLAC_MAX_BLOCK_SIZE: I64 = 65_535
+/// Maximum FLAC channel count accepted by the decoder.
+pub const FLAC_MAX_CHANNELS: I64 = 8
+/// Maximum total samples per channel accepted by the decoder (P0-4 OOM-bomb defense).
+pub const FLAC_MAX_TOTAL_SAMPLES: I64 = 134_217_728
+/// Maximum decoded interleaved PCM bytes accepted by the decoder (256 MiB).
+pub const FLAC_MAX_DECODED_BYTES: I64 = 268_435_456
+const FLAC_PCM_BYTES_PER_SAMPLE: I64 = 8
+
+// Checks per-channel totalSamples against both the absolute sample budget and the
+// decoded-byte budget using division so no multiplication can overflow.
+fun FlacTotalSamplesWithinBudget(totalSamples: I64, channels: I64) -> Bool {
+	if totalSamples < 0 || channels <= 0 || channels > FLAC_MAX_CHANNELS {
+		return false
+	}
+	if totalSamples > FLAC_MAX_TOTAL_SAMPLES { return false }
+	let maxFramesByBytes = FLAC_MAX_DECODED_BYTES / (channels * FLAC_PCM_BYTES_PER_SAMPLE)
+	totalSamples <= maxFramesByBytes
+}
+
 struct FlacCrc8Table {
 	tbl: List[U8]
 }
@@ -877,11 +898,20 @@ fun ParseFlacMetadata(data: List[U8]) -> struct(FlacStreamInfo, I64) ! AudioErro
 			if minBs < 16 || maxBs < minBs {
 				return .Err(.InvalidHeader("invalid FLAC STREAMINFO block size bounds"))
 			}
+			if maxBs > FLAC_MAX_BLOCK_SIZE {
+				return .Err(.InvalidHeader("FLAC STREAMINFO block size ${maxBs} exceeds limit ${FLAC_MAX_BLOCK_SIZE}"))
+			}
 			if sr <= 0 {
 				return .Err(.InvalidHeader("invalid FLAC STREAMINFO sample rate"))
 			}
+			if ch <= 0 || ch > FLAC_MAX_CHANNELS {
+				return .Err(.InvalidHeader("FLAC STREAMINFO channel count ${ch} exceeds limit ${FLAC_MAX_CHANNELS}"))
+			}
 			if bps < 4 || bps > 32 {
 				return .Err(.InvalidHeader("invalid FLAC STREAMINFO bits per sample: ${bps}"))
+			}
+			if !FlacTotalSamplesWithinBudget(total, ch) {
+				return .Err(.InvalidHeader("FLAC STREAMINFO total samples ${total} exceeds decoder budget"))
 			}
 
 			let md5: List[U8] = []
@@ -959,6 +989,9 @@ fun FlacPredictNext(samples: List[I64], pred: FlacResidualPredictor) -> I64 {
 // applying the FIXED or LPC predictor on the fly so no temporary residual list
 // is allocated and each residual is visited exactly once.
 fun DecodeFlacResidualInto(var br: FlacBitReader, samples: List[I64], blockSize: I64, pred: FlacResidualPredictor) -> Unit ! AudioError {
+	if blockSize <= 0 || blockSize > FLAC_MAX_BLOCK_SIZE {
+		return .Err(.CorruptData("FLAC residual block size ${blockSize} out of range"))
+	}
 	let codingMethod = match br.ReadBits(2) {
 		.Ok(v) => v as I64
 		.Err(e) => return .Err(e)
@@ -1036,6 +1069,9 @@ fun DecodeFlacResidualInto(var br: FlacBitReader, samples: List[I64], blockSize:
 }
 
 fun DecodeFlacSubframe(var br: FlacBitReader, blockSize: I64, subBps: I64) -> List[I64] ! AudioError {
+	if blockSize <= 0 || blockSize > FLAC_MAX_BLOCK_SIZE {
+		return .Err(.CorruptData("FLAC subframe block size ${blockSize} out of range"))
+	}
 	let zeroPad = match br.ReadBits(1) {
 		.Ok(v) => v as I64
 		.Err(e) => return .Err(e)
@@ -1273,6 +1309,9 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 		} else {
 			blockSize = 256 << bsCode - 8
 		}
+		if blockSize <= 0 || blockSize > FLAC_MAX_BLOCK_SIZE {
+			return .Err(.CorruptData("FLAC frame block size ${blockSize} exceeds limit ${FLAC_MAX_BLOCK_SIZE}"))
+		}
 
 		// Sample rate
 		if srCode == 12 {
@@ -1302,8 +1341,26 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 		} else {
 			return .Err(.CorruptData("reserved FLAC channel assignment ${chAssign}"))
 		}
+		if frameChannels <= 0 || frameChannels > FLAC_MAX_CHANNELS {
+			return .Err(.CorruptData("FLAC frame channel count ${frameChannels} exceeds limit ${FLAC_MAX_CHANNELS}"))
+		}
 		if frameChannels != info.channels {
 			return .Err(.CorruptData("FLAC frame channel count ${frameChannels} mismatches STREAMINFO ${info.channels}"))
+		}
+
+		// Enforce decoder accumulation budget before allocating subframe buffers.
+		let maxPcmSamples = FLAC_MAX_DECODED_BYTES / FLAC_PCM_BYTES_PER_SAMPLE
+		if blockSize > maxPcmSamples / frameChannels {
+			return .Err(.CorruptData("FLAC frame block size ${blockSize} exceeds decoded sample budget"))
+		}
+		let frameSampleCount = blockSize * frameChannels
+		let currentSamples = pcm.Len()
+		if currentSamples > maxPcmSamples - frameSampleCount {
+			return .Err(.CorruptData("FLAC decoded sample budget exceeded"))
+		}
+		let currentFrames = currentSamples / info.channels
+		if blockSize > FLAC_MAX_TOTAL_SAMPLES - currentFrames {
+			return .Err(.CorruptData("FLAC decoded total sample budget exceeded"))
 		}
 
 		// Sample size
@@ -1439,6 +1496,9 @@ pub fun DecodeFlac(data: List[U8]) -> AudioBuffer ! AudioError {
 	}
 	let info = pair.0
 	let pcm = pair.1
+	if pcm.Len() > FLAC_MAX_DECODED_BYTES / FLAC_PCM_BYTES_PER_SAMPLE {
+		return .Err(.CorruptData("FLAC decoded PCM exceeds decoder budget"))
+	}
 	let scale = Pow2F64(info.bitsPerSample - 1)
 	let samples: List[F64] = []
 	var i: I64 = 0
