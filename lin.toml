@@ -1,6 +1,6 @@
 [package]
 name = "audio"
-version = "0.1.2"
+version = "0.1.3"
 lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin audio buffer, RIFF WAVE, RFC 9639 FLAC lossless codec, RFC 3533 Ogg container, and DSP pipeline."
