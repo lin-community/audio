@@ -1,7 +1,7 @@
 [package]
 name = "audio"
-version = "0.1.3"
-lin = ">=0.20.0"
+version = "0.1.4"
+lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin audio buffer, RIFF WAVE, RFC 9639 FLAC lossless codec, RFC 3533 Ogg container, and DSP pipeline."
 description_zh = "纯 Lin 实现的音频缓冲区、RIFF WAVE、RFC 9639 FLAC 无损编解码器、RFC 3533 Ogg 容器与 DSP 信号处理管线。"
