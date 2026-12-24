@@ -1,0 +1,128 @@
+//! RFC 9639 FLAC metadata and STREAMINFO block parsing.
+
+// ----------------------------------------------------------------------------
+// Metadata & STREAMINFO Parsing
+// ----------------------------------------------------------------------------
+
+fun ParseFlacMetadata(data: List[U8]) -> struct(FlacStreamInfo, I64) ! AudioError {
+	if data.Len() < 42 { return .Err(.UnexpectedEof("FLAC header and STREAMINFO")) }
+	// "fLaC"
+	if !MatchAscii4(data, 0, 0x66 as U8, 0x4C as U8, 0x61 as U8, 0x43 as U8) {
+		return .Err(.InvalidHeader("missing fLaC magic"))
+	}
+
+	var pos: I64 = 4
+	var hasStreamInfo = false
+	var info = FlacStreamInfo{
+		minBlockSize: 0
+		maxBlockSize: 0
+		minFrameSize: 0
+		maxFrameSize: 0
+		sampleRate: 0
+		channels: 0
+		bitsPerSample: 0
+		totalSamples: 0
+		md5: []
+	}
+
+	var isLast = false
+	for !isLast {
+		if pos + 4 > data.Len() {
+			return .Err(.UnexpectedEof("FLAC metadata block header"))
+		}
+		let hdr = data[pos] as I64
+		isLast = hdr & 0x80 != 0
+		let blockType = hdr & 0x7F
+		let blockLen = ReadBeU24(data, pos + 1)
+		pos += 4
+
+		if blockType == 127 {
+			return .Err(.InvalidHeader("forbidden FLAC metadata block type 127"))
+		}
+		if pos + blockLen > data.Len() {
+			return .Err(.UnexpectedEof("FLAC metadata block payload"))
+		}
+
+		if !hasStreamInfo {
+			if blockType != 0 {
+				return .Err(.InvalidHeader("first FLAC metadata block must be STREAMINFO"))
+			}
+			if blockLen != 34 {
+				return .Err(.InvalidHeader("FLAC STREAMINFO block must be 34 bytes, got ${blockLen}"))
+			}
+			let minBs = ReadBeU16(data, pos)
+			let maxBs = ReadBeU16(data, pos + 2)
+			let minFs = ReadBeU24(data, pos + 4)
+			let maxFs = ReadBeU24(data, pos + 7)
+
+			// Bytes 10..17: 20-bit sampleRate | 3-bit (channels-1) | 5-bit (bps-1) | 36-bit totalSamples
+			let b10 = data[pos + 10] as I64
+			let b11 = data[pos + 11] as I64
+			let b12 = data[pos + 12] as I64
+			let b13 = data[pos + 13] as I64
+			let b14 = data[pos + 14] as I64
+			let b15 = data[pos + 15] as I64
+			let b16 = data[pos + 16] as I64
+			let b17 = data[pos + 17] as I64
+
+			let sr = b10 << 12 | b11 << 4 | b12 >> 4
+			let ch = (b12 >> 1 & 0x7) + 1
+			let bps = ((b12 & 0x1) << 4 | b13 >> 4) + 1
+			let total = (b13 & 0xF) << 32 | b14 << 24 | b15 << 16 | b16 << 8 | b17
+
+			if minBs < 16 || maxBs < minBs {
+				return .Err(.InvalidHeader("invalid FLAC STREAMINFO block size bounds"))
+			}
+			if maxBs > FLAC_MAX_BLOCK_SIZE {
+				return .Err(.InvalidHeader("FLAC STREAMINFO block size ${maxBs} exceeds limit ${FLAC_MAX_BLOCK_SIZE}"))
+			}
+			if sr <= 0 {
+				return .Err(.InvalidHeader("invalid FLAC STREAMINFO sample rate"))
+			}
+			if ch <= 0 || ch > FLAC_MAX_CHANNELS {
+				return .Err(.InvalidHeader("FLAC STREAMINFO channel count ${ch} exceeds limit ${FLAC_MAX_CHANNELS}"))
+			}
+			if bps < 4 || bps > 32 {
+				return .Err(.InvalidHeader("invalid FLAC STREAMINFO bits per sample: ${bps}"))
+			}
+			if !FlacTotalSamplesWithinBudget(total, ch) {
+				return .Err(.InvalidHeader("FLAC STREAMINFO total samples ${total} exceeds decoder budget"))
+			}
+
+			let md5: List[U8] = []
+			var m: I64 = 0
+			for m < 16 {
+				md5.Push(data[pos + 18 + m])
+				m += 1
+			}
+
+			info = FlacStreamInfo{
+				minBlockSize: minBs
+				maxBlockSize: maxBs
+				minFrameSize: minFs
+				maxFrameSize: maxFs
+				sampleRate: sr
+				channels: ch
+				bitsPerSample: bps
+				totalSamples: total
+				md5: md5
+			}
+			hasStreamInfo = true
+		}
+
+		pos += blockLen
+	}
+
+	if !hasStreamInfo {
+		return .Err(.InvalidHeader("missing FLAC STREAMINFO block"))
+	}
+	.Ok(.(info, pos))
+}
+
+/// Inspects the FLAC `STREAMINFO` metadata block without decoding audio frames.
+pub fun InspectFlac(data: List[U8]) -> FlacStreamInfo ! AudioError {
+	match ParseFlacMetadata(data) {
+		.Ok(pair) => .Ok(pair.0)
+		.Err(e) => .Err(e)
+	}
+}

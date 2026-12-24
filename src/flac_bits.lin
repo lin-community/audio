@@ -1,0 +1,326 @@
+//! MSB-first FLAC bit reader/writer and RFC 9639 §9.1.5 UTF-8 coded frame/sample numbers.
+
+import core.bits
+
+// ----------------------------------------------------------------------------
+// MSB-first BitReader & BitWriter
+// ----------------------------------------------------------------------------
+
+struct FlacBitReader {
+	data: List[U8]
+	// Prefetch cursor: index of the next byte to load into `bitBuf`.
+	bytePos: I64
+	// MSB-aligned remaining bit buffer (`bitsAvail` valid bits at the top).
+	bitBuf: U64
+	bitsAvail: I64
+}
+
+fun SignExtend(u: U64, bits: I64) -> I64 {
+	if bits <= 0 { return 0 }
+	if bits >= 64 { return u as I64 }
+	let signBit = 1 as U64 << (bits - 1) as U64
+	if u & signBit != 0 as U64 {
+		let mask = 0xFFFFFFFFFFFFFFFF as U64 << bits as U64
+		(u | mask) as I64
+	} else {
+		u as I64
+	}
+}
+
+def FlacBitReader {
+	fun HasMore(self) -> Bool {
+		self.bitsAvail > 0 || self.bytePos < self.data.Len()
+	}
+
+	/// Absolute logical bit position already consumed from `data`.
+	fun LogicalBitPos(self) -> I64 {
+		self.bytePos * 8 - self.bitsAvail
+	}
+
+	/// Absolute logical byte position; call only when byte-aligned.
+	fun LogicalBytePos(self) -> I64 {
+		self.LogicalBitPos() / 8
+	}
+
+	/// Top up `bitBuf` toward 64 bits (at most 8 bytes per refill).
+	fun Refill(var self) {
+		for self.bitsAvail <= 56 && self.bytePos < self.data.Len() {
+			let shift = 56 - self.bitsAvail
+			self.bitBuf = self.bitBuf | self.data[self.bytePos] as U64 << shift as U64
+			self.bitsAvail += 8
+			self.bytePos += 1
+		}
+	}
+
+	fun ReadBitsSmall(var self, n: I64) -> U64 ! AudioError {
+		if n == 0 { return .Ok(0 as U64) }
+		if self.bitsAvail < n {
+			self.Refill()
+			if self.bitsAvail < n { return .Err(.UnexpectedEof("FLAC bitstream")) }
+		}
+		let shift = 64 - n
+		let v = self.bitBuf >> shift as U64
+		self.bitBuf = self.bitBuf << n as U64
+		self.bitsAvail -= n
+		.Ok(v)
+	}
+
+	fun ReadBits(var self, n: I64) -> U64 ! AudioError {
+		if n == 0 { return .Ok(0 as U64) }
+		if n < 0 || n > 64 { return .Err(.CorruptData("invalid bit read width: ${n}")) }
+		if n > 32 {
+			let hi = match self.ReadBitsSmall(n - 32) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			let lo = match self.ReadBitsSmall(32) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			return .Ok(hi << 32u64 | lo)
+		}
+		self.ReadBitsSmall(n)
+	}
+
+	fun ReadSignedBits(var self, n: I64) -> I64 ! AudioError {
+		let u = match self.ReadBits(n) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		.Ok(SignExtend(u, n))
+	}
+
+	fun ReadUnary(var self) -> I64 ! AudioError {
+		var count: I64 = 0
+		for true {
+			if self.bitsAvail < 32 {
+				self.Refill()
+			}
+			if self.bitsAvail == 0 { return .Err(.UnexpectedEof("FLAC unary code")) }
+			let lz = bits.LeadingZeros64(self.bitBuf)
+			if lz >= self.bitsAvail {
+				count += self.bitsAvail
+				if count > FLAC_UNARY_MAX_RUN {
+					return .Err(.CorruptData("FLAC unary code exceeds limit"))
+				}
+				self.bitBuf = 0 as U64
+				self.bitsAvail = 0
+				continue
+			}
+			count += lz
+			if count > FLAC_UNARY_MAX_RUN {
+				return .Err(.CorruptData("FLAC unary code exceeds limit"))
+			}
+			let consume = lz + 1
+			if consume >= 64 {
+				self.bitBuf = 0 as U64
+				self.bitsAvail = 0
+			} else {
+				self.bitBuf = self.bitBuf << consume as U64
+				self.bitsAvail -= consume
+			}
+			return .Ok(count)
+		}
+		.Ok(count)
+	}
+
+	fun ReadByte(var self) -> U8 ! AudioError {
+		if self.bitsAvail == 0 {
+			if self.bytePos >= self.data.Len() { return .Err(.UnexpectedEof("FLAC byte")) }
+			let b = self.data[self.bytePos]
+			self.bytePos += 1
+			return .Ok(b)
+		}
+		if self.bitsAvail >= 8 {
+			let b = (self.bitBuf >> 56u64) as U8
+			self.bitBuf = self.bitBuf << 8u64
+			self.bitsAvail -= 8
+			return .Ok(b)
+		}
+		let v = match self.ReadBitsSmall(8) {
+			.Ok(x) => x
+			.Err(e) => return .Err(e)
+		}
+		.Ok(v as U8)
+	}
+
+	fun AlignToByte(var self) -> Unit ! AudioError {
+		let padBits = self.bitsAvail & 7
+		if padBits != 0 {
+			let pad = match self.ReadBitsSmall(padBits) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			if pad != 0 as U64 {
+				return .Err(.CorruptData("non-zero byte alignment padding in FLAC frame"))
+			}
+		}
+		.Ok(.())
+	}
+}
+
+struct FlacBitWriter {
+	out: List[U8]
+	curByte: I64
+	bitCount: I64
+}
+
+fun NewFlacBitWriter() -> FlacBitWriter {
+	FlacBitWriter{ out: []; curByte: 0; bitCount: 0 }
+}
+
+def FlacBitWriter {
+	fun WriteBits(var self, val: U64, n: I64) {
+		if n <= 0 { return }
+		var rem = n
+		for rem > 0 {
+			let space = 8 - self.bitCount
+			let take = if rem < space { rem } else { space }
+			let shift = rem - take
+			let mask = (1 as U64 << take as U64) - 1 as U64
+			let chunk = (val >> shift as U64 & mask) as I64
+			self.curByte = self.curByte << take | chunk
+			self.bitCount += take
+			if self.bitCount == 8 {
+				self.out.Push(self.curByte as U8)
+				self.curByte = 0
+				self.bitCount = 0
+			}
+			rem -= take
+		}
+	}
+
+	fun WriteSignedBits(var self, val: I64, n: I64) {
+		if n <= 0 { return }
+		if n >= 64 {
+			self.WriteBits(val as U64, 64)
+			return
+		}
+		let mask = (1 as U64 << n as U64) - 1 as U64
+		self.WriteBits(val as U64 & mask, n)
+	}
+
+	fun WriteUnary(var self, q: I64) {
+		var rem = q
+		for rem >= 8 {
+			self.WriteBits(0 as U64, 8)
+			rem -= 8
+		}
+		if rem > 0 {
+			self.WriteBits(0 as U64, rem)
+		}
+		self.WriteBits(1 as U64, 1)
+	}
+
+	fun WriteByte(var self, b: U8) {
+		if self.bitCount == 0 {
+			self.out.Push(b)
+		} else {
+			self.WriteBits(b as U64, 8)
+		}
+	}
+
+	fun AlignToByte(var self) {
+		if self.bitCount > 0 {
+			let pad = 8 - self.bitCount
+			self.curByte = self.curByte << pad
+			self.out.Push(self.curByte as U8)
+			self.curByte = 0
+			self.bitCount = 0
+		}
+	}
+
+	fun TotalBits(self) -> I64 {
+		self.out.Len() * 8 + self.bitCount
+	}
+}
+
+// ----------------------------------------------------------------------------
+// UTF-8 Extended Coded Frame/Sample Number (RFC 9639 §9.1.5)
+// ----------------------------------------------------------------------------
+
+fun ReadFlacUtf8Number(var br: FlacBitReader, maxBytes: I64) -> I64 ! AudioError {
+	let b0 = match br.ReadByte() {
+		.Ok(v) => v as I64
+		.Err(e) => return .Err(e)
+	}
+	if b0 & 0x80 == 0 { return .Ok(b0) }
+	var totalBytes: I64 = 0
+	var val: I64 = 0
+	if b0 & 0xE0 == 0xC0 {
+		totalBytes = 2
+		val = b0 & 0x1F
+	} else if b0 & 0xF0 == 0xE0 {
+		totalBytes = 3
+		val = b0 & 0x0F
+	} else if b0 & 0xF8 == 0xF0 {
+		totalBytes = 4
+		val = b0 & 0x07
+	} else if b0 & 0xFC == 0xF8 {
+		totalBytes = 5
+		val = b0 & 0x03
+	} else if b0 & 0xFE == 0xFC {
+		totalBytes = 6
+		val = b0 & 0x01
+	} else if b0 == 0xFE {
+		totalBytes = 7
+		val = 0
+	} else {
+		return .Err(.CorruptData("invalid FLAC UTF-8 coded number lead byte"))
+	}
+	if totalBytes > maxBytes {
+		return .Err(.CorruptData("FLAC UTF-8 coded number exceeds allowed width"))
+	}
+	var i: I64 = 1
+	for i < totalBytes {
+		let cb = match br.ReadByte() {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		if cb & 0xC0 != 0x80 {
+			return .Err(.CorruptData("invalid FLAC UTF-8 continuation byte"))
+		}
+		val = val << 6 | cb & 0x3F
+		i += 1
+	}
+	.Ok(val)
+}
+
+fun WriteFlacUtf8Number(var bw: FlacBitWriter, v: I64) {
+	if v < 0x80 {
+		bw.WriteByte(v as U8)
+	} else if v < 0x800 {
+		bw.WriteByte((0xC0 | v >> 6 & 0x1F) as U8)
+		bw.WriteByte((0x80 | v & 0x3F) as U8)
+	} else if v < 0x10000 {
+		bw.WriteByte((0xE0 | v >> 12 & 0x0F) as U8)
+		bw.WriteByte((0x80 | v >> 6 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v & 0x3F) as U8)
+	} else if v < 0x200000 {
+		bw.WriteByte((0xF0 | v >> 18 & 0x07) as U8)
+		bw.WriteByte((0x80 | v >> 12 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v >> 6 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v & 0x3F) as U8)
+	} else if v < 0x4000000 {
+		bw.WriteByte((0xF8 | v >> 24 & 0x03) as U8)
+		bw.WriteByte((0x80 | v >> 18 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v >> 12 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v >> 6 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v & 0x3F) as U8)
+	} else if v < 0x80000000 {
+		bw.WriteByte((0xFC | v >> 30 & 0x01) as U8)
+		bw.WriteByte((0x80 | v >> 24 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v >> 18 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v >> 12 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v >> 6 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v & 0x3F) as U8)
+	} else {
+		bw.WriteByte(0xFE as U8)
+		bw.WriteByte((0x80 | v >> 30 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v >> 24 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v >> 18 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v >> 12 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v >> 6 & 0x3F) as U8)
+		bw.WriteByte((0x80 | v & 0x3F) as U8)
+	}
+}

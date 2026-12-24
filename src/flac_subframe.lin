@@ -1,0 +1,263 @@
+//! RFC 9639 FLAC residual (RICE/RICE2) and subframe (CONSTANT/VERBATIM/FIXED/LPC) decoding.
+
+// ----------------------------------------------------------------------------
+// RFC 9639 Residual & Subframe Decoding
+// ----------------------------------------------------------------------------
+
+struct FlacResidualPredictor {
+	isLpc: Bool
+	order: I64
+	qlpShift: I64
+	coeffs: List[I64]
+}
+
+fun FlacPredictNext(samples: List[I64], pred: FlacResidualPredictor) -> I64 {
+	let n = samples.Len()
+	if pred.isLpc {
+		var sum: I64 = 0
+		var j: I64 = 0
+		for j < pred.order {
+			sum += pred.coeffs[j] * samples[n - 1 - j]
+			j += 1
+		}
+		return sum >> pred.qlpShift
+	}
+	if pred.order == 1 { return samples[n - 1] }
+	if pred.order == 2 { return 2 * samples[n - 1] - samples[n - 2] }
+	if pred.order == 3 {
+		return 3 * samples[n - 1] - 3 * samples[n - 2] + samples[n - 3]
+	}
+	if pred.order == 4 {
+		return 4 * samples[n - 1] - 6 * samples[n - 2] + 4 * samples[n - 3] - samples[n - 4]
+	}
+	0
+}
+
+// Decodes RICE / RICE2 residuals directly into the reconstructed sample list,
+// applying the FIXED or LPC predictor on the fly so no temporary residual list
+// is allocated and each residual is visited exactly once.
+fun DecodeFlacResidualInto(var br: FlacBitReader, samples: List[I64], blockSize: I64, pred: FlacResidualPredictor) -> Unit ! AudioError {
+	if blockSize <= 0 || blockSize > FLAC_MAX_BLOCK_SIZE {
+		return .Err(.CorruptData("FLAC residual block size ${blockSize} out of range"))
+	}
+	let codingMethod = match br.ReadBits(2) {
+		.Ok(v) => v as I64
+		.Err(e) => return .Err(e)
+	}
+	if codingMethod != 0 && codingMethod != 1 {
+		return .Err(.CorruptData("reserved FLAC residual coding method ${codingMethod}"))
+	}
+	let paramBits = if codingMethod == 0 { 4 } else { 5 }
+	let escapeCode = if codingMethod == 0 { 15 } else { 31 }
+
+	let partOrder = match br.ReadBits(4) {
+		.Ok(v) => v as I64
+		.Err(e) => return .Err(e)
+	}
+
+	let numPartitions = 1 << partOrder
+	if blockSize % numPartitions != 0 {
+		return .Err(.CorruptData("FLAC blockSize ${blockSize} not divisible by ${numPartitions} partitions"))
+	}
+	let basePartLen = blockSize / numPartitions
+	if basePartLen < pred.order {
+		return .Err(.CorruptData("FLAC residual partition smaller than predictor order"))
+	}
+
+	var p: I64 = 0
+	for p < numPartitions {
+		let count = if p == 0 { basePartLen - pred.order } else { basePartLen }
+		let riceParam = match br.ReadBits(paramBits) {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		if riceParam == escapeCode {
+			let rawBps = match br.ReadBits(5) {
+				.Ok(v) => v as I64
+				.Err(e) => return .Err(e)
+			}
+			var i: I64 = 0
+			if rawBps == 0 {
+				for i < count {
+					samples.Push(FlacPredictNext(samples, pred))
+					i += 1
+				}
+			} else {
+				for i < count {
+					let sv = match br.ReadSignedBits(rawBps) {
+						.Ok(v) => v
+						.Err(e) => return .Err(e)
+					}
+					samples.Push(FlacPredictNext(samples, pred) + sv)
+					i += 1
+				}
+			}
+		} else {
+			var i: I64 = 0
+			for i < count {
+				let q = match br.ReadUnary() {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				let r = match br.ReadBits(riceParam) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				let folded = q as U64 << riceParam as U64 | r
+				let half = (folded >> 1 as U64) as I64
+				let signedVal = if folded & 1 as U64 == 0 as U64 { half } else { -half - 1 }
+				samples.Push(FlacPredictNext(samples, pred) + signedVal)
+				i += 1
+			}
+		}
+		p += 1
+	}
+
+	.Ok(.())
+}
+
+fun DecodeFlacSubframe(var br: FlacBitReader, blockSize: I64, subBps: I64) -> List[I64] ! AudioError {
+	if blockSize <= 0 || blockSize > FLAC_MAX_BLOCK_SIZE {
+		return .Err(.CorruptData("FLAC subframe block size ${blockSize} out of range"))
+	}
+	let zeroPad = match br.ReadBits(1) {
+		.Ok(v) => v as I64
+		.Err(e) => return .Err(e)
+	}
+	if zeroPad != 0 {
+		return .Err(.CorruptData("non-zero FLAC subframe header padding bit"))
+	}
+	let sfType = match br.ReadBits(6) {
+		.Ok(v) => v as I64
+		.Err(e) => return .Err(e)
+	}
+	let hasWasted = match br.ReadBits(1) {
+		.Ok(v) => v as I64
+		.Err(e) => return .Err(e)
+	}
+	var wastedBits: I64 = 0
+	if hasWasted != 0 {
+		let u = match br.ReadUnary() {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		wastedBits = u + 1
+		if wastedBits >= subBps {
+			return .Err(.CorruptData("FLAC wasted bits ${wastedBits} >= subframe bps ${subBps}"))
+		}
+	}
+	let effBps = subBps - wastedBits
+	let samples: List[I64] = []
+
+	if sfType == 0 {
+		// CONSTANT
+		let c = match br.ReadSignedBits(effBps) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		var i: I64 = 0
+		for i < blockSize {
+			samples.Push(c)
+			i += 1
+		}
+	} else if sfType == 1 {
+		// VERBATIM
+		var i: I64 = 0
+		for i < blockSize {
+			let sv = match br.ReadSignedBits(effBps) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			samples.Push(sv)
+			i += 1
+		}
+	} else if sfType >= 8 && sfType <= 12 {
+		// FIXED (order 0..4)
+		let order = sfType - 8
+		if order > blockSize {
+			return .Err(.CorruptData("FLAC FIXED predictor order exceeds blockSize"))
+		}
+		var w: I64 = 0
+		for w < order {
+			let sv = match br.ReadSignedBits(effBps) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			samples.Push(sv)
+			w += 1
+		}
+		let fixedCoeffs: List[I64] = []
+		let fixedPred = FlacResidualPredictor{
+			isLpc: false
+			order: order
+			qlpShift: 0
+			coeffs: fixedCoeffs
+		}
+		match DecodeFlacResidualInto(var br, samples, blockSize, fixedPred) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+	} else if sfType >= 32 && sfType <= 63 {
+		// LPC (order 1..32)
+		let order = sfType - 31
+		if order > blockSize {
+			return .Err(.CorruptData("FLAC LPC predictor order exceeds blockSize"))
+		}
+		var w: I64 = 0
+		for w < order {
+			let sv = match br.ReadSignedBits(effBps) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			samples.Push(sv)
+			w += 1
+		}
+		let qlpPrecRaw = match br.ReadBits(4) {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		if qlpPrecRaw == 15 {
+			return .Err(.CorruptData("invalid FLAC LPC coefficient precision 15"))
+		}
+		let qlpPrec = qlpPrecRaw + 1
+		let qlpShift = match br.ReadSignedBits(5) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		if qlpShift < 0 {
+			return .Err(.CorruptData("negative FLAC LPC shift ${qlpShift}"))
+		}
+		let coeffs: List[I64] = []
+		var c: I64 = 0
+		for c < order {
+			let cv = match br.ReadSignedBits(qlpPrec) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			coeffs.Push(cv)
+			c += 1
+		}
+		let lpcPred = FlacResidualPredictor{
+			isLpc: true
+			order: order
+			qlpShift: qlpShift
+			coeffs: coeffs
+		}
+		match DecodeFlacResidualInto(var br, samples, blockSize, lpcPred) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+	} else {
+		return .Err(.CorruptData("reserved FLAC subframe type ${sfType}"))
+	}
+
+	if wastedBits > 0 {
+		var i: I64 = 0
+		for i < samples.Len() {
+			samples[i] = samples[i] << wastedBits
+			i += 1
+		}
+	}
+
+	.Ok(samples)
+}

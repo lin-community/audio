@@ -5,12 +5,14 @@ import core.mem
 
 // IEEE 754 binary64 bit-cast helpers for 64-bit float WAV samples.
 fun WavF64ToBits(v: F64) -> U64 {
+	// SAFETY: F64 and U64 are both 8-byte plain value types; every bit pattern is valid.
 	unsafe {
 		mem.BitCast[U64, F64](v)
 	}
 }
 
 fun WavF64FromBits(bits: U64) -> F64 {
+	// SAFETY: U64 and F64 are both 8-byte plain value types; IEEE 754 bit reinterpretation is defined.
 	unsafe {
 		mem.BitCast[F64, U64](bits)
 	}

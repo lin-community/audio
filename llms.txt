@@ -64,6 +64,9 @@ Core audio buffer representation, error types, and channel/sample utilities.
 - `pub fun BiquadFilter.Reset(var self)` — Resets internal filter delay state to zero.
 - `pub fun BiquadFilter.ProcessSample(var self, x: F64) -> F64` — Processes a single sample through this filter (Direct Form II Transposed).
 - `pub fun BiquadFilter.Process(self, buf: AudioBuffer) -> AudioBuffer` — Filters an entire `AudioBuffer` with independent per-channel filter state.
+- `pub fun Delay(buf: AudioBuffer, delaySec: F64, feedback: F64, wetMix: F64) -> AudioBuffer` — Applies a feedback delay / echo effect to `buf`.
+- `pub fun SoftClip(buf: AudioBuffer, drive: F64) -> AudioBuffer` — Applies smooth hyperbolic-tangent soft clipping with input `drive` (`>= 0.01`).
+- `pub fun Limiter(buf: AudioBuffer, threshold: F64, releaseSec: F64) -> AudioBuffer` — Applies a peak-envelope feed-forward brickwall limiter capping output at `threshold`.
 - `pub struct FftTwiddleSlot { /* private fields */ }` — Shared lazy-init slot for the FFT twiddle table (also testable in isolation).
 - `pub fun FftTwiddleTryLockGlobalForTest() -> Bool` — Acquires the production FFT cache lock for atomic contended-fallback tests.
 - `pub fun FftTwiddleUnlockGlobalForTest()` — Releases the production FFT cache lock acquired by `FftTwiddleTryLockGlobalForTest`.
@@ -73,8 +76,6 @@ Core audio buffer representation, error types, and channel/sample utilities.
 - `pub fun FftTwiddleCheckSlotForTest(slot: ^FftTwiddleSlot) -> Bool` — Loads through a provided slot and verifies the table has the expected size.
 - `pub fun FftTwiddleTryLockSlotForTest(slot: ^FftTwiddleSlot) -> Bool` — Acquires the slot lock for contention/fallback tests.
 - `pub fun FftTwiddleUnlockSlotForTest(slot: ^FftTwiddleSlot)` — Releases the slot lock acquired via `FftTwiddleTryLockSlotForTest`.
-- `pub fun ResampleLinear(buf: AudioBuffer, targetSampleRate: I64) -> Result[AudioBuffer,AudioError]` — Resamples `buf` to `targetSampleRate` using linear interpolation.
-- `pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -> Result[AudioBuffer,AudioError]` — Resamples `buf` to `targetSampleRate` using a Hann-windowed sinc kernel with anti-aliasing cutoff.
 - `pub struct Complex { pub re: F64 pub im: F64 }` — Complex number with double-precision real and imaginary components.
 - `pub fun Complex.Magnitude(self) -> F64` — Returns the Euclidean magnitude `sqrt(re^2 + im^2)`.
 - `pub fun Complex.Phase(self) -> F64` — Returns the phase angle `atan2(im, re)` in radians.
@@ -82,9 +83,8 @@ Core audio buffer representation, error types, and channel/sample utilities.
 - `pub fun Ifft(input: List[Complex]) -> Result[List[Complex],AudioError]` — Computes the inverse radix-2 Cooley-Tukey IFFT of `input` (length must be a power of 2).
 - `pub fun MagnitudeSpectrum(samples: List[F64]) -> Result[List[F64],AudioError]` — Computes the single-sided magnitude spectrum (`N/2 + 1` bins, DC through Nyquist)
 - `pub fun HannWindow(samples: List[F64]) -> List[F64]` — Applies a Hann window to `samples` for spectral analysis.
-- `pub fun Delay(buf: AudioBuffer, delaySec: F64, feedback: F64, wetMix: F64) -> AudioBuffer` — Applies a feedback delay / echo effect to `buf`.
-- `pub fun SoftClip(buf: AudioBuffer, drive: F64) -> AudioBuffer` — Applies smooth hyperbolic-tangent soft clipping with input `drive` (`>= 0.01`).
-- `pub fun Limiter(buf: AudioBuffer, threshold: F64, releaseSec: F64) -> AudioBuffer` — Applies a peak-envelope feed-forward brickwall limiter capping output at `threshold`.
+- `pub fun ResampleLinear(buf: AudioBuffer, targetSampleRate: I64) -> Result[AudioBuffer,AudioError]` — Resamples `buf` to `targetSampleRate` using linear interpolation.
+- `pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -> Result[AudioBuffer,AudioError]` — Resamples `buf` to `targetSampleRate` using a Hann-windowed sinc kernel with anti-aliasing cutoff.
 - `pub enum FlacStereoMode { Auto Independent LeftSide RightSide MidSide }` — FLAC stereo channel assignment mode for encoding.
 - `pub struct FlacEncodeOptions { pub bitsPerSample: I64 pub blockSize: I64 pub stereoMode: FlacStereoMode }` — Configuration options for `EncodeFlacWithOptions`.
 - `pub struct FlacStreamInfo { pub minBlockSize: I64 pub maxBlockSize: I64 pub minFrameSize: I64 pub maxFrameSize: I64 pub sampleRate: I64 pub channels: I64 pub bitsPerSample: I64 pub totalSamples: I64 pub md5: List[U8] }` — Parsed metadata from a FLAC `STREAMINFO` block.
@@ -112,11 +112,11 @@ Core audio buffer representation, error types, and channel/sample utilities.
 - `pub fun FlacCrc16TryLockSlotForTest(slot: ^FlacCrc16Slot) -> Bool` — Acquires the slot lock for contention/fallback tests.
 - `pub fun FlacCrc16UnlockSlotForTest(slot: ^FlacCrc16Slot)` — Releases the slot lock acquired via `FlacCrc16TryLockSlotForTest`.
 - `pub fun FlacCrc16(data: List[U8], start: I64, endExclusive: I64) -> U16` — Computes the FLAC frame footer CRC-16 (polynomial `0x8005`, MSB-first, init `0x0000`)
-- `pub fun FlacMd5(data: List[U8]) -> List[U8]` — Computes the 16-byte RFC 1321 MD5 digest of `data`.
-- `pub fun InspectFlac(data: List[U8]) -> Result[FlacStreamInfo,AudioError]` — Inspects the FLAC `STREAMINFO` metadata block without decoding audio frames.
 - `pub fun DecodeFlac(data: List[U8]) -> Result[AudioBuffer,AudioError]` — Decodes an RFC 9639 FLAC bitstream into a normalized `AudioBuffer`.
 - `pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> Result[List[U8],AudioError]` — Encodes `buf` into an RFC 9639 compliant FLAC bitstream using explicit encoding options.
 - `pub fun EncodeFlac(buf: AudioBuffer) -> Result[List[U8],AudioError]` — Encodes `buf` into a standard 16-bit RFC 9639 FLAC bitstream.
+- `pub fun FlacMd5(data: List[U8]) -> List[U8]` — Computes the 16-byte RFC 1321 MD5 digest of `data`.
+- `pub fun InspectFlac(data: List[U8]) -> Result[FlacStreamInfo,AudioError]` — Inspects the FLAC `STREAMINFO` metadata block without decoding audio frames.
 - `pub const OGG_FLAG_CONTINUED: U8` — Ogg page header flag indicating a continued packet from the previous page (`0x01`).
 - `pub const OGG_FLAG_BOS: U8` — Ogg page header flag indicating the first page (Beginning Of Stream) of a logical bitstream (`0x02`).
 - `pub const OGG_FLAG_EOS: U8` — Ogg page header flag indicating the last page (End Of Stream) of a logical bitstream (`0x04`).

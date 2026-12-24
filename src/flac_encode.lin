@@ -1,0 +1,544 @@
+//! RFC 9639 FLAC lossless audio encoder.
+
+import core.math
+
+// ----------------------------------------------------------------------------
+// RFC 9639 FLAC Encoder
+// ----------------------------------------------------------------------------
+
+fun FoldSignedToRice(v: I64) -> U64 {
+	if v >= 0 {
+		v as U64 << 1 as U64
+	} else {
+		(-v as U64 << 1 as U64) - 1 as U64
+	}
+}
+
+fun EstimateBestRiceParam(folded: List[U64], start: I64, count: I64, maxParam: I64) -> struct(I64, I64) {
+	if count == 0 { return .(0, 0) }
+	var sum: U64 = 0 as U64
+	var maxVal: U64 = 0 as U64
+	var i = start
+	let end = start + count
+	for i < end {
+		let u = folded[i]
+		sum = sum + u
+		if u > maxVal {
+			maxVal = u
+		}
+		i += 1
+	}
+
+	// Start near floor(log2(mean))
+	let mean = sum / count as U64
+	var guess: I64 = 0
+	var tmp = mean
+	for tmp > 0 as U64 && guess < maxParam {
+		tmp = tmp >> 1 as U64
+		guess += 1
+	}
+
+	// Check a tight window around guess, plus minimum k that keeps max quotient bounded
+	var minSafeK: I64 = 0
+	for minSafeK < maxParam && maxVal >> minSafeK as U64 > 256 as U64 {
+		minSafeK += 1
+	}
+	var lo = guess - 2
+	if lo < minSafeK {
+		lo = minSafeK
+	}
+	var hi = guess + 2
+	if hi < lo {
+		hi = lo
+	}
+	if hi > maxParam {
+		hi = maxParam
+	}
+
+	var bestK = lo
+	var bestBits: I64 = 0x7FFFFFFFFFFFFFFF
+	var k = lo
+	for k <= hi {
+		var bits: I64 = count * (1 + k)
+		var j = start
+		for j < end {
+			bits += (folded[j] >> k as U64) as I64
+			j += 1
+		}
+		if bits < bestBits {
+			bestBits = bits
+			bestK = k
+		}
+		k += 1
+	}
+	.(bestK, bestBits)
+}
+
+fun EncodeSubframeFixed(samples: List[I64], subBps: I64, order: I64) -> struct(List[U8], I64, I64) {
+	let n = samples.Len()
+	let folded: List[U64] = []
+	var i = order
+	for i < n {
+		var pred: I64 = 0
+		if order == 1 {
+			pred = samples[i - 1]
+		} else if order == 2 {
+			pred = 2 * samples[i - 1] - samples[i - 2]
+		} else if order == 3 {
+			pred = 3 * samples[i - 1] - 3 * samples[i - 2] + samples[i - 3]
+		} else if order == 4 {
+			pred = 4 * samples[i - 1] - 6 * samples[i - 2] + 4 * samples[i - 3] - samples[i - 4]
+		}
+		folded.Push(FoldSignedToRice(samples[i] - pred))
+		i += 1
+	}
+
+	// Determine whether RICE (4-bit param, max 14) or RICE2 (5-bit param, max 30) is safer
+	var maxFolded: U64 = 0 as U64
+	var fi: I64 = 0
+	for fi < folded.Len() {
+		if folded[fi] > maxFolded {
+			maxFolded = folded[fi]
+		}
+		fi += 1
+	}
+	let useRice2 = maxFolded >> 14 as U64 > 256 as U64
+	let codingMethod = if useRice2 { 1 } else { 0 }
+	let paramBits = if useRice2 { 5 } else { 4 }
+	let maxParam = if useRice2 { 30 } else { 14 }
+
+	// Choose best partition order 0..4
+	var bestPo: I64 = 0
+	var bestTotalBits: I64 = 0x7FFFFFFFFFFFFFFF
+	var bestParams: List[I64] = []
+
+	var po: I64 = 0
+	for po <= 4 {
+		let numParts = 1 << po
+		if n % numParts == 0 {
+			let baseLen = n / numParts
+			if baseLen >= order {
+				var totalBits: I64 = 8 + order * subBps + 6
+				let params: List[I64] = []
+				var offset: I64 = 0
+				var p: I64 = 0
+				for p < numParts {
+					let cnt = if p == 0 { baseLen - order } else { baseLen }
+					let est = EstimateBestRiceParam(folded, offset, cnt, maxParam)
+					params.Push(est.0)
+					totalBits += paramBits + est.1
+					offset += cnt
+					p += 1
+				}
+				if totalBits < bestTotalBits {
+					bestTotalBits = totalBits
+					bestPo = po
+					bestParams = params
+				}
+			}
+		}
+		po += 1
+	}
+
+	// Emit subframe bits into a local BitWriter
+	var bw = NewFlacBitWriter()
+	// Subframe header: 0 (1 bit), type = 8 + order (6 bits), wasted = 0 (1 bit)
+	bw.WriteBits((8 + order << 1) as U64, 8)
+	var w: I64 = 0
+	for w < order {
+		bw.WriteSignedBits(samples[w], subBps)
+		w += 1
+	}
+	bw.WriteBits(codingMethod as U64, 2)
+	bw.WriteBits(bestPo as U64, 4)
+
+	let numParts = 1 << bestPo
+	let baseLen = n / numParts
+	var offset: I64 = 0
+	var p: I64 = 0
+	for p < numParts {
+		let cnt = if p == 0 { baseLen - order } else { baseLen }
+		let k = bestParams[p]
+		bw.WriteBits(k as U64, paramBits)
+		let mask = (1 as U64 << k as U64) - 1 as U64
+		var j: I64 = 0
+		for j < cnt {
+			let u = folded[offset + j]
+			let q = (u >> k as U64) as I64
+			let r = u & mask
+			bw.WriteUnary(q)
+			if k > 0 {
+				bw.WriteBits(r, k)
+			}
+			j += 1
+		}
+		offset += cnt
+		p += 1
+	}
+
+	let totalBits = bw.TotalBits()
+	let remBits = bw.bitCount
+	if bw.bitCount > 0 {
+		bw.out.Push((bw.curByte << 8 - bw.bitCount) as U8)
+	}
+	.(bw.out, totalBits, remBits)
+}
+
+fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64) {
+	let n = samples.Len()
+	// 1. Check CONSTANT
+	var isConst = true
+	let first = samples[0]
+	var i: I64 = 1
+	for i < n {
+		if samples[i] != first {
+			isConst = false
+			break
+		}
+		i += 1
+	}
+	if isConst {
+		// Header: 0 (1 bit), type=0 (6 bits), wasted=0 (1 bit) => 0x00
+		bw.WriteBits(0 as U64, 8)
+		bw.WriteSignedBits(first, subBps)
+		return
+	}
+
+	// 2. Compare FIXED orders 0..4 vs VERBATIM
+	let verbatimBits = 8 + n * subBps
+	var bestBits = verbatimBits
+	var bestIsFixed = false
+	var bestFixedBytes: List[U8] = []
+	var bestFixedTotalBits: I64 = 0
+
+	let maxOrder = if n < 4 { n } else { 4 }
+	var order: I64 = 0
+	for order <= maxOrder {
+		let cand = EncodeSubframeFixed(samples, subBps, order)
+		if cand.1 < bestBits {
+			bestBits = cand.1
+			bestIsFixed = true
+			bestFixedBytes = cand.0
+			bestFixedTotalBits = cand.1
+		}
+		order += 1
+	}
+
+	if bestIsFixed {
+		let fullBytes = bestFixedTotalBits / 8
+		let tailBits = bestFixedTotalBits % 8
+		var bi: I64 = 0
+		for bi < fullBytes {
+			bw.WriteByte(bestFixedBytes[bi])
+			bi += 1
+		}
+		if tailBits > 0 {
+			let lastByte = bestFixedBytes[fullBytes] as U64 >> (8 - tailBits) as U64
+			bw.WriteBits(lastByte, tailBits)
+		}
+	} else {
+		// VERBATIM: header 0 | 000001 | 0 => 0x02
+		bw.WriteBits(2 as U64, 8)
+		var vi: I64 = 0
+		for vi < n {
+			bw.WriteSignedBits(samples[vi], subBps)
+			vi += 1
+		}
+	}
+}
+
+fun BlockSizeCode(bs: I64) -> I64 {
+	if bs == 192 { return 1 }
+	if bs == 576 { return 2 }
+	if bs == 1152 { return 3 }
+	if bs == 2304 { return 4 }
+	if bs == 4608 { return 5 }
+	if bs == 256 { return 8 }
+	if bs == 512 { return 9 }
+	if bs == 1024 { return 10 }
+	if bs == 2048 { return 11 }
+	if bs == 4096 { return 12 }
+	if bs == 8192 { return 13 }
+	if bs == 16384 { return 14 }
+	if bs == 32768 { return 15 }
+	if bs <= 256 { return 6 }
+	7
+}
+
+fun SampleRateCode(sr: I64) -> I64 {
+	if sr == 88200 { return 1 }
+	if sr == 176400 { return 2 }
+	if sr == 192000 { return 3 }
+	if sr == 8000 { return 4 }
+	if sr == 16000 { return 5 }
+	if sr == 22050 { return 6 }
+	if sr == 24000 { return 7 }
+	if sr == 32000 { return 8 }
+	if sr == 44100 { return 9 }
+	if sr == 48000 { return 10 }
+	if sr == 96000 { return 11 }
+	if sr % 1000 == 0 && sr / 1000 <= 255 { return 12 }
+	if sr <= 65535 { return 13 }
+	if sr % 10 == 0 && sr / 10 <= 65535 { return 14 }
+	0
+}
+
+fun SampleSizeCode(bps: I64) -> I64 {
+	if bps == 8 { return 1 }
+	if bps == 12 { return 2 }
+	if bps == 16 { return 4 }
+	if bps == 20 { return 5 }
+	if bps == 24 { return 6 }
+	if bps == 32 { return 7 }
+	0
+}
+
+fun EncodeFlacFrame(chData: List[List[I64]], sampleRate: I64, bps: I64, frameIndex: I64, chAssign: I64) -> List[U8] {
+	let channels = chData.Len()
+	let blockSize = chData[0].Len()
+
+	var bw = NewFlacBitWriter()
+	// Sync (14 bits = 0x3FFE), reserved (0), blockingStrategy (0 = fixed)
+	bw.WriteBits(0xFFF8 as U64, 16)
+
+	let bsCode = BlockSizeCode(blockSize)
+	let srCode = SampleRateCode(sampleRate)
+	let ssCode = SampleSizeCode(bps)
+
+	bw.WriteBits(bsCode as U64, 4)
+	bw.WriteBits(srCode as U64, 4)
+	bw.WriteBits(chAssign as U64, 4)
+	bw.WriteBits(ssCode as U64, 3)
+	bw.WriteBits(0 as U64, 1)
+
+	WriteFlacUtf8Number(var bw, frameIndex)
+
+	if bsCode == 6 {
+		bw.WriteByte((blockSize - 1) as U8)
+	} else if bsCode == 7 {
+		let v = blockSize - 1
+		bw.WriteByte((v >> 8 & 0xFF) as U8)
+		bw.WriteByte((v & 0xFF) as U8)
+	}
+
+	if srCode == 12 {
+		bw.WriteByte((sampleRate / 1000) as U8)
+	} else if srCode == 13 {
+		bw.WriteByte((sampleRate >> 8 & 0xFF) as U8)
+		bw.WriteByte((sampleRate & 0xFF) as U8)
+	} else if srCode == 14 {
+		let v = sampleRate / 10
+		bw.WriteByte((v >> 8 & 0xFF) as U8)
+		bw.WriteByte((v & 0xFF) as U8)
+	}
+
+	// Frame header CRC-8
+	let crc8 = FlacCrc8(bw.out, 0, bw.out.Len())
+	bw.WriteByte(crc8)
+
+	// Subframes (with stereo decorrelation if requested)
+	if channels == 2 && chAssign == 8 {
+		// Left / Side
+		let left = chData[0]
+		let right = chData[1]
+		let side: List[I64] = []
+		var i: I64 = 0
+		for i < blockSize {
+			side.Push(left[i] - right[i])
+			i += 1
+		}
+		WriteBestFlacSubframe(var bw, left, bps)
+		WriteBestFlacSubframe(var bw, side, bps + 1)
+	} else if channels == 2 && chAssign == 9 {
+		// Side / Right
+		let left = chData[0]
+		let right = chData[1]
+		let side: List[I64] = []
+		var i: I64 = 0
+		for i < blockSize {
+			side.Push(left[i] - right[i])
+			i += 1
+		}
+		WriteBestFlacSubframe(var bw, side, bps + 1)
+		WriteBestFlacSubframe(var bw, right, bps)
+	} else if channels == 2 && chAssign == 10 {
+		// Mid / Side
+		let left = chData[0]
+		let right = chData[1]
+		let mid: List[I64] = []
+		let side: List[I64] = []
+		var i: I64 = 0
+		for i < blockSize {
+			mid.Push(left[i] + right[i] >> 1)
+			side.Push(left[i] - right[i])
+			i += 1
+		}
+		WriteBestFlacSubframe(var bw, mid, bps)
+		WriteBestFlacSubframe(var bw, side, bps + 1)
+	} else {
+		var c: I64 = 0
+		for c < channels {
+			WriteBestFlacSubframe(var bw, chData[c], bps)
+			c += 1
+		}
+	}
+
+	// Zero-pad to byte boundary & append CRC-16 footer
+	bw.AlignToByte()
+	let crc16 = FlacCrc16(bw.out, 0, bw.out.Len()) as I64
+	bw.WriteByte((crc16 >> 8 & 0xFF) as U8)
+	bw.WriteByte((crc16 & 0xFF) as U8)
+	bw.out
+}
+
+/// Encodes `buf` into an RFC 9639 compliant FLAC bitstream using explicit encoding options.
+pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List[U8] ! AudioError {
+	if buf.sampleRate <= 0 || buf.sampleRate > 655350 {
+		return .Err(.InvalidParameter("FLAC sampleRate must be in 1..655350"))
+	}
+	if buf.channels <= 0 || buf.channels > 8 {
+		return .Err(.InvalidParameter("FLAC channels must be in 1..8"))
+	}
+	if buf.samples.Len() % buf.channels != 0 {
+		return .Err(.InvalidParameter("samples length must be divisible by channels"))
+	}
+	let bps = opts.bitsPerSample
+	if bps != 8 && bps != 16 && bps != 24 {
+		return .Err(.InvalidParameter("FLAC encoder supports 8, 16, or 24 bitsPerSample"))
+	}
+	if opts.blockSize < 16 || opts.blockSize > 65535 {
+		return .Err(.InvalidParameter("FLAC blockSize must be in 16..65535"))
+	}
+
+	let totalFrames = buf.FrameCount()
+	let halfScale = Pow2F64(bps - 1)
+	let minSample = -(1 << bps - 1)
+	let maxSample = (1 << bps - 1) - 1
+
+	let pcm: List[I64] = []
+	var i: I64 = 0
+	for i < buf.samples.Len() {
+		let clamped = ClampSample(buf.samples[i])
+		let q = math.ClampI64(math.Round(clamped * halfScale) as I64, minSample, maxSample)
+		pcm.Push(q)
+		i += 1
+	}
+
+	let md5 = ComputeFlacPcmMd5(pcm, bps)
+	let nominalBlockSize = opts.blockSize
+
+	// Build output: "fLaC" + STREAMINFO (34 bytes, isLast = 1)
+	let out: List[U8] = []
+	PushAscii4(out, 0x66 as U8, 0x4C as U8, 0x61 as U8, 0x43 as U8)
+	// Metadata header: isLast=1 (0x80) | type=0 (STREAMINFO), length = 34
+	out.Push(0x80 as U8)
+	PushBeU24(out, 34)
+
+	// STREAMINFO starts at byte 8
+	PushBeU16(out, nominalBlockSize)
+	PushBeU16(out, nominalBlockSize)
+	// minFrameSize (24-bit) & maxFrameSize (24-bit) placeholders at offsets 12..18
+	PushBeU24(out, 0)
+	PushBeU24(out, 0)
+
+	// 20-bit sampleRate | 3-bit (ch-1) | 5-bit (bps-1) | 36-bit totalSamples
+	let sr = buf.sampleRate
+	let chM1 = buf.channels - 1
+	let bpsM1 = bps - 1
+	out.Push((sr >> 12 & 0xFF) as U8)
+	out.Push((sr >> 4 & 0xFF) as U8)
+	out.Push(((sr & 0xF) << 4 | chM1 << 1 | bpsM1 >> 4 & 0x1) as U8)
+	out.Push(((bpsM1 & 0xF) << 4 | totalFrames >> 32 & 0xF) as U8)
+	out.Push((totalFrames >> 24 & 0xFF) as U8)
+	out.Push((totalFrames >> 16 & 0xFF) as U8)
+	out.Push((totalFrames >> 8 & 0xFF) as U8)
+	out.Push((totalFrames & 0xFF) as U8)
+
+	var mi: I64 = 0
+	for mi < 16 {
+		out.Push(md5[mi])
+		mi += 1
+	}
+
+	var minFrameSize: I64 = 0xFFFFFF
+	var maxFrameSize: I64 = 0
+	var framePos: I64 = 0
+	var frameIdx: I64 = 0
+
+	for framePos < totalFrames {
+		let rem = totalFrames - framePos
+		let bs = if rem < nominalBlockSize { rem } else { nominalBlockSize }
+
+		let chData: List[List[I64]] = []
+		var c: I64 = 0
+		for c < buf.channels {
+			let chBuf: List[I64] = []
+			var f: I64 = 0
+			for f < bs {
+				chBuf.Push(pcm[(framePos + f) * buf.channels + c])
+				f += 1
+			}
+			chData.Push(chBuf)
+			c += 1
+		}
+
+		var frameBytes: List[U8] = []
+		if buf.channels == 2 {
+			match opts.stereoMode {
+				.Independent => {
+					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 1)
+				}
+				.LeftSide => {
+					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 8)
+				}
+				.RightSide => {
+					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 9)
+				}
+				.MidSide => {
+					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 10)
+				}
+				.Auto => {
+					let ind = EncodeFlacFrame(chData, sr, bps, frameIdx, 1)
+					let ms = EncodeFlacFrame(chData, sr, bps, frameIdx, 10)
+					frameBytes = if ms.Len() < ind.Len() { ms } else { ind }
+				}
+			}
+		} else {
+			frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, buf.channels - 1)
+		}
+
+		let flen = frameBytes.Len()
+		if flen < minFrameSize {
+			minFrameSize = flen
+		}
+		if flen > maxFrameSize {
+			maxFrameSize = flen
+		}
+
+		var bi: I64 = 0
+		for bi < flen {
+			out.Push(frameBytes[bi])
+			bi += 1
+		}
+
+		framePos += bs
+		frameIdx += 1
+	}
+
+	// Patch minFrameSize & maxFrameSize in STREAMINFO if frames were emitted
+	if frameIdx > 0 && maxFrameSize <= 0xFFFFFF {
+		out[12] = (minFrameSize >> 16 & 0xFF) as U8
+		out[13] = (minFrameSize >> 8 & 0xFF) as U8
+		out[14] = (minFrameSize & 0xFF) as U8
+		out[15] = (maxFrameSize >> 16 & 0xFF) as U8
+		out[16] = (maxFrameSize >> 8 & 0xFF) as U8
+		out[17] = (maxFrameSize & 0xFF) as U8
+	}
+
+	.Ok(out)
+}
+
+/// Encodes `buf` into a standard 16-bit RFC 9639 FLAC bitstream.
+pub fun EncodeFlac(buf: AudioBuffer) -> List[U8] ! AudioError {
+	EncodeFlacWithOptions(buf, FlacEncodeOptions{})
+}

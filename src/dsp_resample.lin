@@ -1,0 +1,245 @@
+//! Linear interpolation and anti-aliased Hann-windowed sinc audio resamplers.
+
+import core.math
+
+// Default half-window when callers pass an invalid ResampleSinc halfWindow.
+const RESAMPLE_SINC_DEFAULT_HALF_WINDOW: I64 = 8
+
+/// Resamples `buf` to `targetSampleRate` using linear interpolation.
+pub fun ResampleLinear(buf: AudioBuffer, targetSampleRate: I64) -> AudioBuffer ! AudioError {
+	if targetSampleRate <= 0 {
+		return .Err(.InvalidParameter("targetSampleRate must be positive"))
+	}
+	if buf.sampleRate <= 0 || buf.channels <= 0 {
+		return .Err(.InvalidParameter("source buffer has invalid sampleRate or channels"))
+	}
+	let srcFrames = buf.FrameCount()
+	if srcFrames == 0 {
+		return .Ok(AudioBuffer{ sampleRate: targetSampleRate; channels: buf.channels; samples: [] })
+	}
+	if targetSampleRate == buf.sampleRate { return .Ok(buf.Clone()) }
+
+	let ratio = buf.sampleRate as F64 / targetSampleRate as F64
+	var dstFrames = math.Round(srcFrames as F64 / ratio) as I64
+	if dstFrames < 1 {
+		dstFrames = 1
+	}
+
+	let ch = buf.channels
+	let lastFrame = srcFrames - 1
+	let out: List[F64] = []
+	var srcPos: F64 = 0.0
+	var df: I64 = 0
+	for df < dstFrames {
+		var idx0 = srcPos as I64
+		let frac = srcPos - idx0 as F64
+		if idx0 >= srcFrames {
+			idx0 = lastFrame
+		}
+		let idx1 = if idx0 + 1 >= srcFrames { lastFrame } else { idx0 + 1 }
+
+		let base0 = idx0 * ch
+		let base1 = idx1 * ch
+		var c: I64 = 0
+		for c < ch {
+			let s0 = buf.samples[base0 + c]
+			let s1 = buf.samples[base1 + c]
+			out.Push(s0 + (s1 - s0) * frac)
+			c += 1
+		}
+		srcPos += ratio
+		df += 1
+	}
+
+	.Ok(AudioBuffer{ sampleRate: targetSampleRate; channels: ch; samples: out })
+}
+
+fun Sinc(x: F64) -> F64 {
+	if math.Abs(x) < 1e-12 { return 1.0 }
+	let px = math.PI * x
+	math.Sin(px) / px
+}
+
+// Rational-phase kernel table budget. Covers all common audio-rate ratios
+// (44.1k<->32k = 441/320, 48k<->44.1k = 160/147, etc.) while capping total
+// cached weights via MAX_SINC_TABLE_ENTRIES.
+const MAX_SINC_TABLE_PHASES: I64 = 1024
+const MAX_SINC_TABLE_ENTRIES: I64 = 65536
+
+fun GcdI64(a: I64, b: I64) -> I64 {
+	var x = a
+	var y = b
+	for y != 0 {
+		let r = x % y
+		x = y
+		y = r
+	}
+	if x < 0 {
+		-x
+	} else {
+		x
+	}
+}
+
+/// Resamples `buf` to `targetSampleRate` using a Hann-windowed sinc kernel with anti-aliasing cutoff.
+pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -> AudioBuffer ! AudioError {
+	if targetSampleRate <= 0 {
+		return .Err(.InvalidParameter("targetSampleRate must be positive"))
+	}
+	if buf.sampleRate <= 0 || buf.channels <= 0 {
+		return .Err(.InvalidParameter("source buffer has invalid sampleRate or channels"))
+	}
+	let hw = if halfWindow < 2 { RESAMPLE_SINC_DEFAULT_HALF_WINDOW } else { halfWindow }
+	let srcFrames = buf.FrameCount()
+	if srcFrames == 0 {
+		return .Ok(AudioBuffer{ sampleRate: targetSampleRate; channels: buf.channels; samples: [] })
+	}
+	if targetSampleRate == buf.sampleRate { return .Ok(buf.Clone()) }
+
+	let ratio = buf.sampleRate as F64 / targetSampleRate as F64
+	let cutoff = math.Min(1.0, targetSampleRate as F64 / buf.sampleRate as F64)
+	var dstFrames = math.Round(srcFrames as F64 / ratio) as I64
+	if dstFrames < 1 {
+		dstFrames = 1
+	}
+
+	let ch = buf.channels
+	let hwF = hw as F64
+	let lastFrame = srcFrames - 1
+	let out: List[F64] = []
+	// Reused per-frame per-channel accumulators (no per-frame allocation).
+	let acc: List[F64] = []
+	var ac: I64 = 0
+	for ac < ch {
+		acc.Push(0.0)
+		ac += 1
+	}
+
+	// Rational-phase kernel table fast path. When the sample-rate ratio reduces to a
+	// small denominator (e.g. 2:1, 160:147), each output phase repeats exactly, so the
+	// Hann-windowed sinc weights are precomputed once per phase and reused for every
+	// frame instead of recomputing sin/cos for every tap.
+	let g = GcdI64(buf.sampleRate, targetSampleRate)
+	let numRate = buf.sampleRate / g
+	let denRate = targetSampleRate / g
+	let taps = hw * 2
+	if denRate <= MAX_SINC_TABLE_PHASES && taps * denRate <= MAX_SINC_TABLE_ENTRIES && dstFrames >= denRate {
+		let kernel: List[F64] = []
+		let invSums: List[F64] = []
+		var phaseIdx: I64 = 0
+		for phaseIdx < denRate {
+			let p = phaseIdx as F64 / denRate as F64
+			var weightSum = 0.0
+			var j: I64 = 0
+			for j < taps {
+				let offset = j - hw + 1
+				let d = p - offset as F64
+				let win = 0.5 * (1.0 + math.Cos(math.PI * d / hwF))
+				let w = cutoff * Sinc(d * cutoff) * win
+				kernel.Push(w)
+				weightSum += w
+				j += 1
+			}
+			invSums.Push(if math.Abs(weightSum) > 1e-12 { 1.0 / weightSum } else { 1.0 })
+			phaseIdx += 1
+		}
+
+		let wholeStep = numRate / denRate
+		let remStep = numRate % denRate
+		var centerFloor: I64 = 0
+		var phaseRem: I64 = 0
+		var df: I64 = 0
+		for df < dstFrames {
+			var c: I64 = 0
+			for c < ch {
+				acc[c] = 0.0
+				c += 1
+			}
+			let rowBase = phaseRem * taps
+			var j: I64 = 0
+			for j < taps {
+				let offset = j - hw + 1
+				let k = centerFloor + offset
+				let clampedK = if k < 0 {
+					0
+				} else if k > lastFrame {
+					lastFrame
+				} else {
+					k
+				}
+				let w = kernel[rowBase + j]
+				let base = clampedK * ch
+				var ci: I64 = 0
+				for ci < ch {
+					acc[ci] = acc[ci] + buf.samples[base + ci] * w
+					ci += 1
+				}
+				j += 1
+			}
+			let invW = invSums[phaseRem]
+			var ci: I64 = 0
+			for ci < ch {
+				out.Push(acc[ci] * invW)
+				ci += 1
+			}
+			centerFloor += wholeStep
+			phaseRem += remStep
+			if phaseRem >= denRate {
+				phaseRem -= denRate
+				centerFloor += 1
+			}
+			df += 1
+		}
+		return .Ok(AudioBuffer{ sampleRate: targetSampleRate; channels: ch; samples: out })
+	}
+
+	var center: F64 = 0.0
+	var df: I64 = 0
+	for df < dstFrames {
+		let centerFloor = math.Floor(center) as I64
+		let startIdx = centerFloor - hw + 1
+		let endIdx = centerFloor + hw
+
+		var c: I64 = 0
+		for c < ch {
+			acc[c] = 0.0
+			c += 1
+		}
+		var weightSum = 0.0
+
+		var k = startIdx
+		for k <= endIdx {
+			let d = center - k as F64
+			if math.Abs(d) <= hwF {
+				let win = 0.5 * (1.0 + math.Cos(math.PI * d / hwF))
+				let w = cutoff * Sinc(d * cutoff) * win
+				weightSum += w
+				let clampedK = if k < 0 {
+					0
+				} else if k > lastFrame {
+					lastFrame
+				} else {
+					k
+				}
+				let base = clampedK * ch
+				var ci: I64 = 0
+				for ci < ch {
+					acc[ci] = acc[ci] + buf.samples[base + ci] * w
+					ci += 1
+				}
+			}
+			k += 1
+		}
+
+		let invW = if math.Abs(weightSum) > 1e-12 { 1.0 / weightSum } else { 1.0 }
+		var ci: I64 = 0
+		for ci < ch {
+			out.Push(acc[ci] * invW)
+			ci += 1
+		}
+		center += ratio
+		df += 1
+	}
+
+	.Ok(AudioBuffer{ sampleRate: targetSampleRate; channels: ch; samples: out })
+}

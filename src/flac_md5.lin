@@ -1,0 +1,126 @@
+//! RFC 1321 MD5 digest and FLAC PCM audio signature helpers.
+
+fun Md5Rotl32(x: U32, s: U32) -> U32 {
+	x << s | x >> 32 as U32 - s
+}
+
+/// Computes the 16-byte RFC 1321 MD5 digest of `data`.
+pub fun FlacMd5(data: List[U8]) -> List[U8] {
+	let k: List[U32] = [0xd76aa478 as U32, 0xe8c7b756 as U32, 0x242070db as U32, 0xc1bdceee as U32, 0xf57c0faf as U32, 0x4787c62a as U32, 0xa8304613 as U32, 0xfd469501 as U32, 0x698098d8 as U32, 0x8b44f7af as U32, 0xffff5bb1 as U32, 0x895cd7be as U32, 0x6b901122 as U32, 0xfd987193 as U32, 0xa679438e as U32, 0x49b40821 as U32, 0xf61e2562 as U32, 0xc040b340 as U32, 0x265e5a51 as U32, 0xe9b6c7aa as U32, 0xd62f105d as U32, 0x02441453 as U32, 0xd8a1e681 as U32, 0xe7d3fbc8 as U32, 0x21e1cde6 as U32, 0xc33707d6 as U32, 0xf4d50d87 as U32, 0x455a14ed as U32, 0xa9e3e905 as U32, 0xfcefa3f8 as U32, 0x676f02d9 as U32, 0x8d2a4c8a as U32, 0xfffa3942 as U32, 0x8771f681 as U32, 0x6d9d6122 as U32, 0xfde5380c as U32, 0xa4beea44 as U32, 0x4bdecfa9 as U32, 0xf6bb4b60 as U32, 0xbebfbc70 as U32, 0x289b7ec6 as U32, 0xeaa127fa as U32, 0xd4ef3085 as U32, 0x04881d05 as U32, 0xd9d4d039 as U32, 0xe6db99e5 as U32, 0x1fa27cf8 as U32, 0xc4ac5665 as U32, 0xf4292244 as U32, 0x432aff97 as U32, 0xab9423a7 as U32, 0xfc93a039 as U32, 0x655b59c3 as U32, 0x8f0ccc92 as U32, 0xffeff47d as U32, 0x85845dd1 as U32, 0x6fa87e4f as U32, 0xfe2ce6e0 as U32, 0xa3014314 as U32, 0x4e0811a1 as U32, 0xf7537e82 as U32, 0xbd3af235 as U32, 0x2ad7d2bb as U32, 0xeb86d391 as U32]
+	let s: List[U32] = [7 as U32, 12 as U32, 17 as U32, 22 as U32, 7 as U32, 12 as U32, 17 as U32, 22 as U32, 7 as U32, 12 as U32, 17 as U32, 22 as U32, 7 as U32, 12 as U32, 17 as U32, 22 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 5 as U32, 9 as U32, 14 as U32, 20 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 4 as U32, 11 as U32, 16 as U32, 23 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32, 6 as U32, 10 as U32, 15 as U32, 21 as U32]
+
+	let msg: List[U8] = []
+	var idx: I64 = 0
+	for idx < data.Len() {
+		msg.Push(data[idx])
+		idx += 1
+	}
+	let bitLen = data.Len() as U64 * 8 as U64
+	msg.Push(0x80 as U8)
+	for msg.Len() % 64 != 56 {
+		msg.Push(0 as U8)
+	}
+	PushLeU64(msg, bitLen)
+
+	var a0: U32 = 0x67452301 as U32
+	var b0: U32 = 0xefcdab89 as U32
+	var c0: U32 = 0x98badcfe as U32
+	var d0: U32 = 0x10325476 as U32
+
+	let m: List[U32] = []
+	var mi: I64 = 0
+	for mi < 16 {
+		m.Push(0 as U32)
+		mi += 1
+	}
+
+	var off: I64 = 0
+	for off < msg.Len() {
+		var w: I64 = 0
+		for w < 16 {
+			m[w] = ReadLeU32(msg, off + w * 4)
+			w += 1
+		}
+		var a = a0
+		var b = b0
+		var c = c0
+		var d = d0
+
+		var i: I64 = 0
+		for i < 64 {
+			var f: U32 = 0 as U32
+			var g: I64 = 0
+			if i < 16 {
+				f = b & c | (b ^ 0xFFFFFFFF as U32) & d
+				g = i
+			} else if i < 32 {
+				f = d & b | (d ^ 0xFFFFFFFF as U32) & c
+				g = (5 * i + 1) % 16
+			} else if i < 48 {
+				f = b ^ c ^ d
+				g = (3 * i + 5) % 16
+			} else {
+				f = c ^ (b | d ^ 0xFFFFFFFF as U32)
+				g = 7 * i % 16
+			}
+			let tmp = d
+			d = c
+			c = b
+			b = b + Md5Rotl32(a + f + k[i] + m[g], s[i])
+			a = tmp
+			i += 1
+		}
+
+		a0 = a0 + a
+		b0 = b0 + b
+		c0 = c0 + c
+		d0 = d0 + d
+		off += 64
+	}
+
+	let digest: List[U8] = []
+	PushLeU32(digest, a0)
+	PushLeU32(digest, b0)
+	PushLeU32(digest, c0)
+	PushLeU32(digest, d0)
+	digest
+}
+
+fun ComputeFlacPcmMd5(pcm: List[I64], bitsPerSample: I64) -> List[U8] {
+	let bytesPerSample = (bitsPerSample + 7) / 8
+	let raw: List[U8] = []
+	var i: I64 = 0
+	for i < pcm.Len() {
+		let v = pcm[i]
+		if bytesPerSample == 1 {
+			raw.Push((v & 0xFF) as U8)
+		} else if bytesPerSample == 2 {
+			PushLeU16(raw, v)
+		} else if bytesPerSample == 3 {
+			PushLeU24(raw, v)
+		} else {
+			PushLeU32(raw, v as U32)
+		}
+		i += 1
+	}
+	FlacMd5(raw)
+}
+
+fun IsZeroMd5(md5: List[U8]) -> Bool {
+	var i: I64 = 0
+	for i < md5.Len() {
+		if md5[i] != 0 as U8 { return false }
+		i += 1
+	}
+	true
+}
+
+fun EqualMd5(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}

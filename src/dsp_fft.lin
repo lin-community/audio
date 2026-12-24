@@ -1,0 +1,335 @@
+//! Radix-2 Cooley-Tukey FFT/IFFT, magnitude spectrum, Hann window, and cached twiddle table.
+
+import core.atomic
+import core.math
+import core.sync
+
+// Radix-2 FFT twiddle table size; shared table uses an atomic-compare-exchange lazy cache.
+const FFT_TWIDDLE_TABLE_SIZE: I64 = 4096
+const FFT_TWIDDLE_HALF_SIZE: I64 = 2048
+
+struct FftTwiddleTable {
+	cos: List[F64]
+	sin: List[F64]
+}
+
+/// Shared lazy-init slot for the FFT twiddle table (also testable in isolation).
+pub struct FftTwiddleSlot {
+	lock: sync.SpinLock
+	cache: ?FftTwiddleTable
+}
+
+// ISSUE-025 workaround: keep the production cache lock/cache as separate literal-initialized
+// globals so they also initialize when `audio` is imported as a dependency package.
+// SAFETY: atomic.Bool provides synchronized, race-free access across threads and coroutines.
+unsafe var fftTwiddleGlobalLock: atomic.Bool = atomic.Bool.New(false)
+// SAFETY: all reads and writes are guarded by fftTwiddleGlobalLock via CompareExchange/Store.
+unsafe var fftTwiddleGlobalCache: ?FftTwiddleTable = .None
+
+/// Builds an independent FFT twiddle table (`4096`-point resolution).
+fun BuildFftTwiddleTable() -> FftTwiddleTable {
+	let cosTable: List[F64] = []
+	let sinTable: List[F64] = []
+	var k: I64 = 0
+	for k < FFT_TWIDDLE_HALF_SIZE {
+		let ang = math.TAU * k as F64 / FFT_TWIDDLE_TABLE_SIZE as F64
+		cosTable.Push(math.Cos(ang))
+		sinTable.Push(math.Sin(ang))
+		k += 1
+	}
+	FftTwiddleTable{ cos: cosTable; sin: sinTable }
+}
+
+def FftTwiddleSlot {
+	fun Get(var self) -> FftTwiddleTable {
+		// Every cache read and write happens while holding the spin lock so publication
+		// is properly synchronized. If the lock is contended, do not spin (cooperative
+		// coroutines could deadlock on the owner) and do not read the cache unlocked:
+		// instead build an independent table for this caller.
+		if self.lock.TryLock() {
+			match self.cache {
+				.Some(v) => {
+					self.lock.Unlock()
+					return v
+				}
+				.None => {}
+			}
+			let built = BuildFftTwiddleTable()
+			self.cache = .Some(built)
+			self.lock.Unlock()
+			return built
+		}
+		BuildFftTwiddleTable()
+	}
+}
+
+fun FftTwiddle() -> FftTwiddleTable {
+	// SAFETY: fftTwiddleGlobalCache is accessed only while holding fftTwiddleGlobalLock.
+	unsafe {
+		if fftTwiddleGlobalLock.CompareExchange(false, true) {
+			let cached = fftTwiddleGlobalCache
+			if let .Some(v) = cached {
+				fftTwiddleGlobalLock.Store(false)
+				return v
+			}
+			let built = BuildFftTwiddleTable()
+			fftTwiddleGlobalCache = .Some(built)
+			fftTwiddleGlobalLock.Store(false)
+			return built
+		}
+	}
+	BuildFftTwiddleTable()
+}
+
+@When(BuildTarget.IS_TEST)
+/// Acquires the production FFT cache lock for atomic contended-fallback tests.
+pub fun FftTwiddleTryLockGlobalForTest() -> Bool {
+	// SAFETY: test hook performs a single atomic CompareExchange on fftTwiddleGlobalLock.
+	unsafe {
+		fftTwiddleGlobalLock.CompareExchange(false, true)
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Releases the production FFT cache lock acquired by `FftTwiddleTryLockGlobalForTest`.
+pub fun FftTwiddleUnlockGlobalForTest() {
+	// SAFETY: test hook releases fftTwiddleGlobalLock via atomic Store(false).
+	unsafe {
+		fftTwiddleGlobalLock.Store(false)
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Clears the production FFT cache under its atomic lock to create a cold state.
+pub fun FftTwiddleResetGlobalCacheForTest() -> Bool {
+	// SAFETY: test hook clears fftTwiddleGlobalCache only while holding fftTwiddleGlobalLock.
+	unsafe {
+		if !fftTwiddleGlobalLock.CompareExchange(false, true) { return false }
+		fftTwiddleGlobalCache = .None
+		fftTwiddleGlobalLock.Store(false)
+		true
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Reports whether the production FFT cache published a table.
+pub fun FftTwiddleGlobalCacheReadyForTest() -> Bool {
+	// SAFETY: test hook reads fftTwiddleGlobalCache only while holding fftTwiddleGlobalLock.
+	unsafe {
+		if !fftTwiddleGlobalLock.CompareExchange(false, true) { return false }
+		let ready = match fftTwiddleGlobalCache {
+			.Some(_) => true
+			.None => false
+		}
+		fftTwiddleGlobalLock.Store(false)
+		ready
+	}
+}
+
+@When(BuildTarget.IS_TEST)
+/// Creates a fresh cold twiddle slot for concurrent initialization tests.
+pub fun NewFftTwiddleSlotForTest() -> ^FftTwiddleSlot {
+	box FftTwiddleSlot{ lock: sync.SpinLock.New(); cache: .None }
+}
+
+@When(BuildTarget.IS_TEST)
+/// Loads through a provided slot and verifies the table has the expected size.
+pub fun FftTwiddleCheckSlotForTest(slot: ^FftTwiddleSlot) -> Bool {
+	let t = slot.Get()
+	t.cos.Len() == FFT_TWIDDLE_HALF_SIZE && t.sin.Len() == FFT_TWIDDLE_HALF_SIZE
+}
+
+@When(BuildTarget.IS_TEST)
+/// Acquires the slot lock for contention/fallback tests.
+pub fun FftTwiddleTryLockSlotForTest(slot: ^FftTwiddleSlot) -> Bool {
+	slot.lock.TryLock()
+}
+
+@When(BuildTarget.IS_TEST)
+/// Releases the slot lock acquired via `FftTwiddleTryLockSlotForTest`.
+pub fun FftTwiddleUnlockSlotForTest(slot: ^FftTwiddleSlot) {
+	slot.lock.Unlock()
+}
+
+// ----------------------------------------------------------------------------
+// Radix-2 Cooley-Tukey FFT & IFFT
+// ----------------------------------------------------------------------------
+
+/// Complex number with double-precision real and imaginary components.
+pub struct Complex {
+	pub re: F64
+	pub im: F64
+}
+
+def Complex {
+	/// Returns the Euclidean magnitude `sqrt(re^2 + im^2)`.
+	pub fun Magnitude(self) -> F64 {
+		math.Sqrt(self.re * self.re + self.im * self.im)
+	}
+
+	/// Returns the phase angle `atan2(im, re)` in radians.
+
+	pub fun Phase(self) -> F64 {
+		math.Atan2(self.im, self.re)
+	}
+}
+
+fun IsPowerOfTwo(n: I64) -> Bool {
+	n > 0 && n & n - 1 == 0
+}
+
+fun FftCosineTable(n: I64) -> List[F64] {
+	if n <= FFT_TWIDDLE_TABLE_SIZE { return FftTwiddle().cos }
+	let table: List[F64] = []
+	var k: I64 = 0
+	for k < n / 2 {
+		table.Push(math.Cos(math.TAU * k as F64 / n as F64))
+		k += 1
+	}
+	table
+}
+
+fun FftSineTable(n: I64, cosTable: List[F64]) -> List[F64] {
+	if n <= FFT_TWIDDLE_TABLE_SIZE { return FftTwiddle().sin }
+	let table: List[F64] = []
+	var k: I64 = 0
+	for k < cosTable.Len() {
+		table.Push(math.Sin(math.TAU * k as F64 / n as F64))
+		k += 1
+	}
+	table
+}
+
+fun FftCore(input: List[Complex], inverse: Bool) -> List[Complex] ! AudioError {
+	let n = input.Len()
+	if !IsPowerOfTwo(n) {
+		return .Err(.InvalidParameter("FFT input length must be a positive power of 2, got ${n}"))
+	}
+
+	// Copy with bit-reversal permutation
+	let buf: List[Complex] = []
+	var i: I64 = 0
+	for i < n {
+		buf.Push(input[i])
+		i += 1
+	}
+
+	var j: I64 = 0
+	var bi: I64 = 1
+	for bi < n {
+		var bit = n >> 1
+		for j & bit != 0 {
+			j = j ^ bit
+			bit = bit >> 1
+		}
+		j = j ^ bit
+		if bi < j {
+			let tmp = buf[bi]
+			buf[bi] = buf[j]
+			buf[j] = tmp
+		}
+		bi += 1
+	}
+
+	// Iterative Cooley-Tukey butterfly stages using precomputed twiddle tables.
+	let sign = if inverse { 1.0 } else { -1.0 }
+	let cosTable = FftCosineTable(n)
+	let sinTable = FftSineTable(n, cosTable)
+	let tableSize = if n <= FFT_TWIDDLE_TABLE_SIZE { FFT_TWIDDLE_TABLE_SIZE } else { n }
+	var size: I64 = 2
+	for size <= n {
+		let half = size >> 1
+		let stride = tableSize / size
+		var start: I64 = 0
+		for start < n {
+			var k: I64 = 0
+			for k < half {
+				let evenIdx = start + k
+				let oddIdx = evenIdx + half
+				let even = buf[evenIdx]
+				let odd = buf[oddIdx]
+				let wRe = cosTable[k * stride]
+				let wIm = sign * sinTable[k * stride]
+
+				let tRe = wRe * odd.re - wIm * odd.im
+				let tIm = wRe * odd.im + wIm * odd.re
+
+				buf[evenIdx] = Complex{ re: even.re + tRe; im: even.im + tIm }
+				buf[oddIdx] = Complex{ re: even.re - tRe; im: even.im - tIm }
+				k += 1
+			}
+			start += size
+		}
+		size = size << 1
+	}
+
+	if inverse {
+		let invN = 1.0 / n as F64
+		var k: I64 = 0
+		for k < n {
+			buf[k] = Complex{ re: buf[k].re * invN; im: buf[k].im * invN }
+			k += 1
+		}
+	}
+
+	.Ok(buf)
+}
+
+/// Computes the forward radix-2 Cooley-Tukey FFT of `input` (length must be a power of 2).
+pub fun Fft(input: List[Complex]) -> List[Complex] ! AudioError {
+	FftCore(input, false)
+}
+
+/// Computes the inverse radix-2 Cooley-Tukey IFFT of `input` (length must be a power of 2).
+pub fun Ifft(input: List[Complex]) -> List[Complex] ! AudioError {
+	FftCore(input, true)
+}
+
+/// Computes the single-sided magnitude spectrum (`N/2 + 1` bins, DC through Nyquist)
+/// of a power-of-2 real sample slice.
+pub fun MagnitudeSpectrum(samples: List[F64]) -> List[F64] ! AudioError {
+	let n = samples.Len()
+	if !IsPowerOfTwo(n) {
+		return .Err(.InvalidParameter("MagnitudeSpectrum input length must be a positive power of 2, got ${n}"))
+	}
+	let complexIn: List[Complex] = []
+	var i: I64 = 0
+	for i < n {
+		complexIn.Push(Complex{ re: samples[i]; im: 0.0 })
+		i += 1
+	}
+	let spec = match Fft(complexIn) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let bins = n / 2 + 1
+	let mags: List[F64] = []
+	var k: I64 = 0
+	for k < bins {
+		mags.Push(spec[k].Magnitude())
+		k += 1
+	}
+	.Ok(mags)
+}
+
+/// Applies a Hann window to `samples` for spectral analysis.
+pub fun HannWindow(samples: List[F64]) -> List[F64] {
+	let n = samples.Len()
+	let out: List[F64] = []
+	if n <= 1 {
+		var i: I64 = 0
+		for i < n {
+			out.Push(samples[i])
+			i += 1
+		}
+		return out
+	}
+	let denom = (n - 1) as F64
+	var i: I64 = 0
+	for i < n {
+		let w = 0.5 * (1.0 - math.Cos(math.TAU * i as F64 / denom))
+		out.Push(samples[i] * w)
+		i += 1
+	}
+	out
+}

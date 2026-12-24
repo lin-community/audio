@@ -1,0 +1,300 @@
+//! RFC 9639 FLAC full stream frame decoding and channel decorrelation reconstruction.
+
+// ----------------------------------------------------------------------------
+// RFC 9639 Full Stream Decoder
+// ----------------------------------------------------------------------------
+
+fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! AudioError {
+	let metaPair = match ParseFlacMetadata(data) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let info = metaPair.0
+	var br = FlacBitReader{
+		data: data
+		bytePos: metaPair.1
+		bitBuf: 0 as U64
+		bitsAvail: 0
+	}
+
+	let pcm: List[I64] = []
+
+	for br.HasMore() {
+		let frameStartByte = br.LogicalBytePos()
+		let sync = match br.ReadBits(14) {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		if sync != 0x3FFE { return .Err(.CorruptData("invalid FLAC frame sync code")) }
+		let reserved0 = match br.ReadBits(1) {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		if reserved0 != 0 {
+			return .Err(.CorruptData("FLAC frame header reserved bit 0 is set"))
+		}
+		let blockingStrategy = match br.ReadBits(1) {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		let bsCode = match br.ReadBits(4) {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		let srCode = match br.ReadBits(4) {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		let chAssign = match br.ReadBits(4) {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		let ssCode = match br.ReadBits(3) {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		let reserved1 = match br.ReadBits(1) {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		if reserved1 != 0 {
+			return .Err(.CorruptData("FLAC frame header reserved bit 1 is set"))
+		}
+
+		// Coded frame or sample number
+		let maxUtf8Bytes = if blockingStrategy == 0 { 6 } else { 7 }
+		match ReadFlacUtf8Number(var br, maxUtf8Bytes) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+
+		// Block size
+		var blockSize: I64 = 0
+		if bsCode == 0 {
+			return .Err(.CorruptData("reserved FLAC block size code 0"))
+		} else if bsCode == 1 {
+			blockSize = 192
+		} else if bsCode >= 2 && bsCode <= 5 {
+			blockSize = 576 << bsCode - 2
+		} else if bsCode == 6 {
+			let b = match br.ReadByte() {
+				.Ok(v) => v as I64
+				.Err(e) => return .Err(e)
+			}
+			blockSize = b + 1
+		} else if bsCode == 7 {
+			let hi = match br.ReadByte() {
+				.Ok(v) => v as I64
+				.Err(e) => return .Err(e)
+			}
+			let lo = match br.ReadByte() {
+				.Ok(v) => v as I64
+				.Err(e) => return .Err(e)
+			}
+			blockSize = (hi << 8 | lo) + 1
+		} else {
+			blockSize = 256 << bsCode - 8
+		}
+		if blockSize <= 0 || blockSize > FLAC_MAX_BLOCK_SIZE {
+			return .Err(.CorruptData("FLAC frame block size ${blockSize} exceeds limit ${FLAC_MAX_BLOCK_SIZE}"))
+		}
+
+		// Sample rate
+		if srCode == 12 {
+			match br.ReadByte() {
+				.Ok(_) => {}
+				.Err(e) => return .Err(e)
+			}
+		} else if srCode == 13 || srCode == 14 {
+			match br.ReadByte() {
+				.Ok(_) => {}
+				.Err(e) => return .Err(e)
+			}
+			match br.ReadByte() {
+				.Ok(_) => {}
+				.Err(e) => return .Err(e)
+			}
+		} else if srCode == 15 {
+			return .Err(.CorruptData("invalid FLAC sample rate code 15"))
+		}
+
+		// Channels
+		var frameChannels: I64 = 0
+		if chAssign <= 7 {
+			frameChannels = chAssign + 1
+		} else if chAssign <= 10 {
+			frameChannels = 2
+		} else {
+			return .Err(.CorruptData("reserved FLAC channel assignment ${chAssign}"))
+		}
+		if frameChannels <= 0 || frameChannels > FLAC_MAX_CHANNELS {
+			return .Err(.CorruptData("FLAC frame channel count ${frameChannels} exceeds limit ${FLAC_MAX_CHANNELS}"))
+		}
+		if frameChannels != info.channels {
+			return .Err(.CorruptData("FLAC frame channel count ${frameChannels} mismatches STREAMINFO ${info.channels}"))
+		}
+
+		// Enforce decoder accumulation budget before allocating subframe buffers.
+		let maxPcmSamples = FLAC_MAX_DECODED_BYTES / FLAC_PCM_BYTES_PER_SAMPLE
+		if blockSize > maxPcmSamples / frameChannels {
+			return .Err(.CorruptData("FLAC frame block size ${blockSize} exceeds decoded sample budget"))
+		}
+		let frameSampleCount = blockSize * frameChannels
+		let currentSamples = pcm.Len()
+		if currentSamples > maxPcmSamples - frameSampleCount {
+			return .Err(.CorruptData("FLAC decoded sample budget exceeded"))
+		}
+		let currentFrames = currentSamples / info.channels
+		if blockSize > FLAC_MAX_TOTAL_SAMPLES - currentFrames {
+			return .Err(.CorruptData("FLAC decoded total sample budget exceeded"))
+		}
+
+		// Sample size
+		var frameBps = info.bitsPerSample
+		if ssCode == 1 {
+			frameBps = 8
+		} else if ssCode == 2 {
+			frameBps = 12
+		} else if ssCode == 3 {
+			return .Err(.CorruptData("reserved FLAC sample size code 3"))
+		} else if ssCode == 4 {
+			frameBps = 16
+		} else if ssCode == 5 {
+			frameBps = 20
+		} else if ssCode == 6 {
+			frameBps = 24
+		} else if ssCode == 7 {
+			frameBps = 32
+		}
+
+		// Verify header CRC-8
+		let crc8BytePos = br.LogicalBytePos()
+		let expectedCrc8 = match br.ReadByte() {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		let actualCrc8 = FlacCrc8(data, frameStartByte, crc8BytePos)
+		if actualCrc8 != expectedCrc8 {
+			return .Err(.ChecksumMismatch("FLAC frame header CRC-8 mismatch"))
+		}
+
+		// Decode subframes
+		let chSamples: List[List[I64]] = []
+		var c: I64 = 0
+		for c < frameChannels {
+			var subBps = frameBps
+			if chAssign == 8 && c == 1 || chAssign == 9 && c == 0 || chAssign == 10 && c == 1 {
+				subBps += 1
+			}
+			let sf = match DecodeFlacSubframe(var br, blockSize, subBps) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			chSamples.Push(sf)
+			c += 1
+		}
+
+		// Channel decorrelation reconstruction
+		if chAssign == 8 {
+			// Left / Side: right = left - side
+			let left = chSamples[0]
+			let side = chSamples[1]
+			var i: I64 = 0
+			for i < blockSize {
+				side[i] = left[i] - side[i]
+				i += 1
+			}
+		} else if chAssign == 9 {
+			// Side / Right: left = side + right
+			let side = chSamples[0]
+			let right = chSamples[1]
+			var i: I64 = 0
+			for i < blockSize {
+				side[i] = side[i] + right[i]
+				i += 1
+			}
+		} else if chAssign == 10 {
+			// Mid / Side: mid2 = (mid << 1) + (side & 1); left = (mid2 + side) >> 1; right = (mid2 - side) >> 1
+			let mid = chSamples[0]
+			let side = chSamples[1]
+			var i: I64 = 0
+			for i < blockSize {
+				let s = side[i]
+				let m = (mid[i] << 1) + (s & 1)
+				mid[i] = m + s >> 1
+				side[i] = m - s >> 1
+				i += 1
+			}
+		}
+
+		// Byte align and verify frame footer CRC-16
+		match br.AlignToByte() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		let crc16Pos = br.LogicalBytePos()
+		let hiCrc = match br.ReadByte() {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		let loCrc = match br.ReadByte() {
+			.Ok(v) => v as I64
+			.Err(e) => return .Err(e)
+		}
+		let expectedCrc16 = (hiCrc << 8 | loCrc) as U16
+		let actualCrc16 = FlacCrc16(data, frameStartByte, crc16Pos)
+		if actualCrc16 != expectedCrc16 {
+			return .Err(.ChecksumMismatch("FLAC frame footer CRC-16 mismatch"))
+		}
+
+		// Interleave decoded frame samples
+		var f: I64 = 0
+		for f < blockSize {
+			var ch: I64 = 0
+			for ch < frameChannels {
+				pcm.Push(chSamples[ch][f])
+				ch += 1
+			}
+			f += 1
+		}
+	}
+
+	let decodedFrames = pcm.Len() / info.channels
+	if info.totalSamples > 0 && decodedFrames != info.totalSamples {
+		return .Err(.CorruptData("FLAC decoded frame count ${decodedFrames} mismatches STREAMINFO ${info.totalSamples}"))
+	}
+
+	if !IsZeroMd5(info.md5) {
+		let computedMd5 = ComputeFlacPcmMd5(pcm, info.bitsPerSample)
+		if !EqualMd5(computedMd5, info.md5) {
+			return .Err(.ChecksumMismatch("FLAC STREAMINFO MD5 mismatch: expected " + HexBytes(info.md5) + ", got " + HexBytes(computedMd5)))
+		}
+	}
+
+	.Ok(.(info, pcm))
+}
+
+/// Decodes an RFC 9639 FLAC bitstream into a normalized `AudioBuffer`.
+pub fun DecodeFlac(data: List[U8]) -> AudioBuffer ! AudioError {
+	let pair = match DecodeFlacRawPcm(data) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let info = pair.0
+	let pcm = pair.1
+	if pcm.Len() > FLAC_MAX_DECODED_BYTES / FLAC_PCM_BYTES_PER_SAMPLE {
+		return .Err(.CorruptData("FLAC decoded PCM exceeds decoder budget"))
+	}
+	let scale = Pow2F64(info.bitsPerSample - 1)
+	let samples: List[F64] = []
+	var i: I64 = 0
+	for i < pcm.Len() {
+		samples.Push(pcm[i] as F64 / scale)
+		i += 1
+	}
+	.Ok(AudioBuffer{
+		sampleRate: info.sampleRate
+		channels: info.channels
+		samples: samples
+	})
+}
