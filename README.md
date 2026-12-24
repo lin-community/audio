@@ -37,7 +37,7 @@ Add `audio` to your `lin.toml`:
 
 ```toml
 [dependencies]
-audio = { pkg = "lin-community/audio", version = "0.1.7" }
+audio = { pkg = "lin-community/audio", version = "0.1.8" }
 ```
 
 ```bash

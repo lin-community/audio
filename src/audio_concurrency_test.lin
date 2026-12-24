@@ -260,12 +260,11 @@ fun TestAtomicGlobalCacheContendedFallback(t: ^testing.Test) {
 	}
 
 	let fftLocked = FftTwiddleTryLockGlobalForTest()
-	let oggLocked = OggCrc32TryLockGlobalForTest()
 	let crc8Locked = FlacCrc8TryLockGlobalForTest()
 	let crc16Locked = FlacCrc16TryLockGlobalForTest()
 
 	var fallbackOk = true
-	if !fftLocked || !oggLocked || !crc8Locked || !crc16Locked {
+	if !fftLocked || !crc8Locked || !crc16Locked {
 		fallbackOk = false
 	}
 
@@ -284,10 +283,8 @@ fun TestAtomicGlobalCacheContendedFallback(t: ^testing.Test) {
 			}
 		}
 	}
-	if oggLocked {
-		if OggCrc32(check) != 0x89A1897F as U32 {
-			fallbackOk = false
-		}
+	if OggCrc32(check) != 0x89A1897F as U32 {
+		fallbackOk = false
 	}
 	if crc8Locked {
 		if FlacCrc8(check, 0, check.Len()) != 0xF4 as U8 {
@@ -303,9 +300,6 @@ fun TestAtomicGlobalCacheContendedFallback(t: ^testing.Test) {
 	if fftLocked {
 		FftTwiddleUnlockGlobalForTest()
 	}
-	if oggLocked {
-		OggCrc32UnlockGlobalForTest()
-	}
 	if crc8Locked {
 		FlacCrc8UnlockGlobalForTest()
 	}
@@ -313,13 +307,12 @@ fun TestAtomicGlobalCacheContendedFallback(t: ^testing.Test) {
 		FlacCrc16UnlockGlobalForTest()
 	}
 
-	t.Assert(fftLocked && oggLocked && crc8Locked && crc16Locked, "acquire production global atomic cache locks")
+	t.Assert(fftLocked && crc8Locked && crc16Locked, "acquire production global atomic cache locks")
 	t.Assert(fallbackOk, "contended production atomic cache fallback produced correct results")
 
 	// After releasing the lock, the next callers must publish and reuse the
 	// production global caches through the CompareExchange path.
 	t.Assert(FftTwiddleResetGlobalCacheForTest(), "reset FFT global cache")
-	t.Assert(OggCrc32ResetGlobalCacheForTest(), "reset Ogg global cache")
 	t.Assert(FlacCrc8ResetGlobalCacheForTest(), "reset FLAC CRC-8 global cache")
 	t.Assert(FlacCrc16ResetGlobalCacheForTest(), "reset FLAC CRC-16 global cache")
 	match Fft(input) {
@@ -333,7 +326,6 @@ fun TestAtomicGlobalCacheContendedFallback(t: ^testing.Test) {
 	t.Equal(FlacCrc8(check, 0, check.Len()), 0xF4 as U8)
 	t.Equal(FlacCrc16(check, 0, check.Len()), 0xFEE8 as U16)
 	t.Assert(FftTwiddleGlobalCacheReadyForTest(), "FFT global cache published")
-	t.Assert(OggCrc32GlobalCacheReadyForTest(), "Ogg global cache published")
 	t.Assert(FlacCrc8GlobalCacheReadyForTest(), "FLAC CRC-8 global cache published")
 	t.Assert(FlacCrc16GlobalCacheReadyForTest(), "FLAC CRC-16 global cache published")
 }
@@ -365,7 +357,6 @@ fun TestAtomicGlobalCacheColdConcurrentInitialization(t: ^testing.Test) {
 	var round: I64 = 0
 	for round < rounds {
 		t.Assert(FftTwiddleResetGlobalCacheForTest(), "reset FFT global cache before round")
-		t.Assert(OggCrc32ResetGlobalCacheForTest(), "reset Ogg global cache before round")
 		t.Assert(FlacCrc8ResetGlobalCacheForTest(), "reset FLAC CRC-8 global cache before round")
 		t.Assert(FlacCrc16ResetGlobalCacheForTest(), "reset FLAC CRC-16 global cache before round")
 
@@ -425,7 +416,6 @@ fun TestAtomicGlobalCacheColdConcurrentInitialization(t: ^testing.Test) {
 		}
 		t.Equal(passed, workers)
 		t.Assert(FftTwiddleGlobalCacheReadyForTest(), "FFT global cache published after concurrent cold init")
-		t.Assert(OggCrc32GlobalCacheReadyForTest(), "Ogg global cache published after concurrent cold init")
 		t.Assert(FlacCrc8GlobalCacheReadyForTest(), "FLAC CRC-8 global cache published after concurrent cold init")
 		t.Assert(FlacCrc16GlobalCacheReadyForTest(), "FLAC CRC-16 global cache published after concurrent cold init")
 		round += 1

@@ -703,6 +703,23 @@ fun TestFlacMultiFrameAndEdgeCases(t: ^testing.Test) {
 
 @Test
 fun TestOggCrc32AndGoldenPage(t: ^testing.Test) {
+	// Verify all 256 .rodata table entries match the RFC 3533 MSB-first generator.
+	var tblIdx: I64 = 0
+	for tblIdx < 256 {
+		var c: U32 = tblIdx as U32 << 24u32
+		var bit: I64 = 0
+		for bit < 8 {
+			if c & 0x80000000u32 != 0u32 {
+				c = c << 1u32 ^ 0x04C11DB7u32
+			} else {
+				c = c << 1u32
+			}
+			bit += 1
+		}
+		t.Equal(OGG_CRC32_TABLE[tblIdx], c)
+		tblIdx += 1
+	}
+
 	// Non-reflected polynomial 0x04C11DB7 check value on "123456789"
 	t.Equal(OggCrc32(BytesFromAscii("123456789")), 0x89A1897F as U32)
 
