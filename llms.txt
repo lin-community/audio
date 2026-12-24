@@ -1,0 +1,165 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Core audio buffer representation, error types, and channel/sample utilities.
+- `pub enum AudioError { InvalidParameter(String) UnexpectedEof(String) InvalidHeader(String) UnsupportedFormat(String) ChecksumMismatch(String) CorruptData(String) BufferMismatch(String) }` — Errors returned by audio buffer operations, codecs, and DSP routines.
+- `pub fun AudioError.Message(self) -> String` — Formats this error as a human-readable diagnostic message.
+- `pub fun AudioError.ToString(self) -> String`
+- `pub struct AudioBuffer { pub sampleRate: I64 pub channels: I64 pub samples: List[F64] }` — Interleaved floating-point PCM audio buffer with normalized samples in `[-1.0, 1.0]`.
+- `pub fun NewBuffer(sampleRate: I64, channels: I64, samples: List[F64]) -> Result[AudioBuffer,AudioError]` — Creates a validated `AudioBuffer`.
+- `pub fun Silence(sampleRate: I64, channels: I64, frameCount: I64) -> Result[AudioBuffer,AudioError]` — Allocates a silent (all-zero) `AudioBuffer` with `frameCount` frames.
+- `pub fun AudioBuffer.FrameCount(self) -> I64` — Returns the number of multi-channel sample frames in this buffer.
+- `pub fun AudioBuffer.DurationSeconds(self) -> F64` — Returns the playback duration of this buffer in seconds.
+- `pub fun AudioBuffer.Peak(self) -> F64` — Returns the maximum absolute sample amplitude across all channels.
+- `pub fun AudioBuffer.Rms(self) -> F64` — Returns the root-mean-square (RMS) level across all samples.
+- `pub fun AudioBuffer.SampleAt(self, frame: I64, channel: I64) -> F64` — Returns the sample value at `(frame, channel)`, or `0.0` if out of bounds.
+- `pub fun AudioBuffer.Clone(self) -> AudioBuffer` — Returns a deep copy of this buffer.
+- `pub fun AudioBuffer.ToMono(self) -> AudioBuffer` — Downmixes this buffer to mono by averaging all channels per frame.
+- `pub fun AudioBuffer.ToStereo(self) -> AudioBuffer` — Converts this buffer to 2-channel stereo.
+- `pub fun AudioBuffer.Trim(self, startFrame: I64, endFrame: I64) -> Result[AudioBuffer,AudioError]` — Extracts frames in `[startFrame, endFrame)`.
+- `pub fun AudioBuffer.ApplyGain(self, gain: F64) -> AudioBuffer` — Returns a new buffer with all samples scaled by linear factor `gain`.
+- `pub fun AudioBuffer.Normalize(self, targetPeak: F64) -> AudioBuffer` — Normalizes this buffer so its peak amplitude equals `targetPeak`.
+- `pub fun FrameCount(buf: AudioBuffer) -> I64` — Returns the number of multi-channel sample frames in `buf`.
+- `pub fun DurationSeconds(buf: AudioBuffer) -> F64` — Returns the playback duration of `buf` in seconds.
+- `pub fun Peak(buf: AudioBuffer) -> F64` — Returns the peak absolute sample amplitude of `buf`.
+- `pub fun Rms(buf: AudioBuffer) -> F64` — Returns the RMS amplitude of `buf`.
+- `pub fun ToMono(buf: AudioBuffer) -> AudioBuffer` — Downmixes `buf` to 1-channel mono.
+- `pub fun ToStereo(buf: AudioBuffer) -> AudioBuffer` — Converts `buf` to 2-channel stereo.
+- `pub fun Trim(buf: AudioBuffer, startFrame: I64, endFrame: I64) -> Result[AudioBuffer,AudioError]` — Extracts frames in `[startFrame, endFrame)` from `buf`.
+- `pub fun Concat(a: AudioBuffer, b: AudioBuffer) -> Result[AudioBuffer,AudioError]` — Concatenates two compatible audio buffers end-to-end.
+- `pub fun MixInto(dst: AudioBuffer, src: AudioBuffer, gainSrc: F64) -> Result[AudioBuffer,AudioError]` — Mixes `src` into `dst` in place with linear gain `gainSrc`.
+- `pub fun Mix(a: AudioBuffer, b: AudioBuffer, gainA: F64, gainB: F64) -> Result[AudioBuffer,AudioError]` — Mixes two compatible audio buffers with linear gains `gainA` and `gainB`.
+- `pub fun ApplyGain(buf: AudioBuffer, gain: F64) -> AudioBuffer` — Returns a new buffer with every sample of `buf` scaled by `gain`.
+- `pub fun Normalize(buf: AudioBuffer, targetPeak: F64) -> AudioBuffer` — Normalizes `buf` so its peak amplitude equals `targetPeak`.
+- `pub fun Sine(freqHz: F64, sampleRate: I64, numFrames: I64, amplitude: F64) -> AudioBuffer` — Generates a mono sine wave `AudioBuffer` of `numFrames` frames.
+- `pub fun Square(freqHz: F64, sampleRate: I64, numFrames: I64, amplitude: F64) -> AudioBuffer` — Generates a mono square wave `AudioBuffer` of `numFrames` frames.
+- `pub fun Sawtooth(freqHz: F64, sampleRate: I64, numFrames: I64, amplitude: F64) -> AudioBuffer` — Generates a mono sawtooth wave `AudioBuffer` ramping from `-amplitude` to `+amplitude`.
+- `pub fun Triangle(freqHz: F64, sampleRate: I64, numFrames: I64, amplitude: F64) -> AudioBuffer` — Generates a mono triangle wave `AudioBuffer` in `[-amplitude, +amplitude]`.
+- `pub fun WhiteNoise(sampleRate: I64, numFrames: I64, amplitude: F64, seed: U64) -> AudioBuffer` — Generates deterministic white noise using xorshift64* in `[-amplitude, +amplitude]`.
+- `pub fun Sweep(startFreqHz: F64, endFreqHz: F64, sampleRate: I64, numFrames: I64, amplitude: F64) -> AudioBuffer` — Generates a phase-continuous linear frequency sweep (chirp) from `startFreqHz` to `endFreqHz`.
+- `pub struct AdsrEnvelope { pub attackSec: F64 pub decaySec: F64 pub sustainLevel: F64 pub releaseSec: F64 }` — Attack-Decay-Sustain-Release amplitude envelope.
+- `pub fun NewAdsr(attackSec: F64, decaySec: F64, sustainLevel: F64, releaseSec: F64) -> AdsrEnvelope` — Creates a validated `AdsrEnvelope` with non-negative segment durations and clamped sustain level.
+- `pub fun AdsrEnvelope.GainAt(self, tSec: F64, noteDurationSec: F64) -> F64` — Evaluates the envelope gain at time `tSec` for a note held until `noteDurationSec`.
+- `pub fun AdsrEnvelope.Apply(self, buf: AudioBuffer, noteDurationSec: F64) -> AudioBuffer` — Applies this ADSR envelope across all channels of `buf`.
+- `pub fun ApplyAdsr(buf: AudioBuffer, env: AdsrEnvelope, noteDurationSec: F64) -> AudioBuffer` — Applies `env` to `buf` for a note held for `noteDurationSec` seconds.
+- `pub struct BiquadFilter { pub b0: F64 pub b1: F64 pub b2: F64 pub a1: F64 pub a2: F64 /* private fields */ }` — Direct Form II Transposed biquad IIR filter.
+- `pub fun LowPass(sampleRate: F64, cutoffHz: F64, q: F64) -> BiquadFilter` — Constructs a second-order low-pass biquad filter.
+- `pub fun HighPass(sampleRate: F64, cutoffHz: F64, q: F64) -> BiquadFilter` — Constructs a second-order high-pass biquad filter.
+- `pub fun BandPass(sampleRate: F64, centerHz: F64, q: F64) -> BiquadFilter` — Constructs a constant-0-dB-peak-gain band-pass biquad filter.
+- `pub fun Notch(sampleRate: F64, centerHz: F64, q: F64) -> BiquadFilter` — Constructs a notch (band-stop) biquad filter.
+- `pub fun PeakingEq(sampleRate: F64, centerHz: F64, q: F64, gainDb: F64) -> BiquadFilter` — Constructs a peaking EQ biquad filter with boost/cut `gainDb`.
+- `pub fun BiquadFilter.Reset(var self)` — Resets internal filter delay state to zero.
+- `pub fun BiquadFilter.ProcessSample(var self, x: F64) -> F64` — Processes a single sample through this filter (Direct Form II Transposed).
+- `pub fun BiquadFilter.Process(self, buf: AudioBuffer) -> AudioBuffer` — Filters an entire `AudioBuffer` with independent per-channel filter state.
+- `pub struct FftTwiddleSlot { /* private fields */ }` — Shared lazy-init slot for the FFT twiddle table (also testable in isolation).
+- `pub fun FftTwiddleTryLockGlobalForTest() -> Bool` — Acquires the production FFT cache lock for atomic contended-fallback tests.
+- `pub fun FftTwiddleUnlockGlobalForTest()` — Releases the production FFT cache lock acquired by `FftTwiddleTryLockGlobalForTest`.
+- `pub fun FftTwiddleResetGlobalCacheForTest() -> Bool` — Clears the production FFT cache under its atomic lock to create a cold state.
+- `pub fun FftTwiddleGlobalCacheReadyForTest() -> Bool` — Reports whether the production FFT cache published a table.
+- `pub fun NewFftTwiddleSlotForTest() -> ^FftTwiddleSlot` — Creates a fresh cold twiddle slot for concurrent initialization tests.
+- `pub fun FftTwiddleCheckSlotForTest(slot: ^FftTwiddleSlot) -> Bool` — Loads through a provided slot and verifies the table has the expected size.
+- `pub fun FftTwiddleTryLockSlotForTest(slot: ^FftTwiddleSlot) -> Bool` — Acquires the slot lock for contention/fallback tests.
+- `pub fun FftTwiddleUnlockSlotForTest(slot: ^FftTwiddleSlot)` — Releases the slot lock acquired via `FftTwiddleTryLockSlotForTest`.
+- `pub fun ResampleLinear(buf: AudioBuffer, targetSampleRate: I64) -> Result[AudioBuffer,AudioError]` — Resamples `buf` to `targetSampleRate` using linear interpolation.
+- `pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -> Result[AudioBuffer,AudioError]` — Resamples `buf` to `targetSampleRate` using a Hann-windowed sinc kernel with anti-aliasing cutoff.
+- `pub struct Complex { pub re: F64 pub im: F64 }` — Complex number with double-precision real and imaginary components.
+- `pub fun Complex.Magnitude(self) -> F64` — Returns the Euclidean magnitude `sqrt(re^2 + im^2)`.
+- `pub fun Complex.Phase(self) -> F64` — Returns the phase angle `atan2(im, re)` in radians.
+- `pub fun Fft(input: List[Complex]) -> Result[List[Complex],AudioError]` — Computes the forward radix-2 Cooley-Tukey FFT of `input` (length must be a power of 2).
+- `pub fun Ifft(input: List[Complex]) -> Result[List[Complex],AudioError]` — Computes the inverse radix-2 Cooley-Tukey IFFT of `input` (length must be a power of 2).
+- `pub fun MagnitudeSpectrum(samples: List[F64]) -> Result[List[F64],AudioError]` — Computes the single-sided magnitude spectrum (`N/2 + 1` bins, DC through Nyquist)
+- `pub fun HannWindow(samples: List[F64]) -> List[F64]` — Applies a Hann window to `samples` for spectral analysis.
+- `pub fun Delay(buf: AudioBuffer, delaySec: F64, feedback: F64, wetMix: F64) -> AudioBuffer` — Applies a feedback delay / echo effect to `buf`.
+- `pub fun SoftClip(buf: AudioBuffer, drive: F64) -> AudioBuffer` — Applies smooth hyperbolic-tangent soft clipping with input `drive` (`>= 0.01`).
+- `pub fun Limiter(buf: AudioBuffer, threshold: F64, releaseSec: F64) -> AudioBuffer` — Applies a peak-envelope feed-forward brickwall limiter capping output at `threshold`.
+- `pub enum FlacStereoMode { Auto Independent LeftSide RightSide MidSide }` — FLAC stereo channel assignment mode for encoding.
+- `pub struct FlacEncodeOptions { pub bitsPerSample: I64 pub blockSize: I64 pub stereoMode: FlacStereoMode }` — Configuration options for `EncodeFlacWithOptions`.
+- `pub struct FlacStreamInfo { pub minBlockSize: I64 pub maxBlockSize: I64 pub minFrameSize: I64 pub maxFrameSize: I64 pub sampleRate: I64 pub channels: I64 pub bitsPerSample: I64 pub totalSamples: I64 pub md5: List[U8] }` — Parsed metadata from a FLAC `STREAMINFO` block.
+- `pub const FLAC_MAX_BLOCK_SIZE: I64` — Maximum FLAC frame/subframe block size accepted by the decoder (RFC 9639 limit).
+- `pub const FLAC_MAX_CHANNELS: I64` — Maximum FLAC channel count accepted by the decoder.
+- `pub const FLAC_MAX_TOTAL_SAMPLES: I64` — Maximum total samples per channel accepted by the decoder (P0-4 OOM-bomb defense).
+- `pub const FLAC_MAX_DECODED_BYTES: I64` — Maximum decoded interleaved PCM bytes accepted by the decoder (256 MiB).
+- `pub struct FlacCrc8Slot { /* private fields */ }` — Shared lazy-init slot for the FLAC CRC-8 table (also testable in isolation).
+- `pub fun FlacCrc8TryLockGlobalForTest() -> Bool` — Acquires the production FLAC CRC-8 cache lock for atomic contended-fallback tests.
+- `pub fun FlacCrc8UnlockGlobalForTest()` — Releases the production FLAC CRC-8 cache lock acquired by `FlacCrc8TryLockGlobalForTest`.
+- `pub fun FlacCrc8ResetGlobalCacheForTest() -> Bool` — Clears the production FLAC CRC-8 cache under its atomic lock to create a cold state.
+- `pub fun FlacCrc8GlobalCacheReadyForTest() -> Bool` — Reports whether the production FLAC CRC-8 cache published a table.
+- `pub fun NewFlacCrc8SlotForTest() -> ^FlacCrc8Slot` — Creates a fresh cold FLAC CRC-8 slot for concurrent initialization tests.
+- `pub fun FlacCrc8CheckSlotForTest(slot: ^FlacCrc8Slot) -> Bool` — Loads through a provided slot and verifies the table has 256 entries.
+- `pub fun FlacCrc8TryLockSlotForTest(slot: ^FlacCrc8Slot) -> Bool` — Acquires the slot lock for contention/fallback tests.
+- `pub fun FlacCrc8UnlockSlotForTest(slot: ^FlacCrc8Slot)` — Releases the slot lock acquired via `FlacCrc8TryLockSlotForTest`.
+- `pub fun FlacCrc8(data: List[U8], start: I64, endExclusive: I64) -> U8` — Computes the FLAC frame header CRC-8 (polynomial `0x07`, MSB-first, init `0x00`)
+- `pub struct FlacCrc16Slot { /* private fields */ }` — Shared lazy-init slot for the FLAC CRC-16 table (also testable in isolation).
+- `pub fun FlacCrc16TryLockGlobalForTest() -> Bool` — Acquires the production FLAC CRC-16 cache lock for atomic contended-fallback tests.
+- `pub fun FlacCrc16UnlockGlobalForTest()` — Releases the production FLAC CRC-16 cache lock acquired by `FlacCrc16TryLockGlobalForTest`.
+- `pub fun FlacCrc16ResetGlobalCacheForTest() -> Bool` — Clears the production FLAC CRC-16 cache under its atomic lock to create a cold state.
+- `pub fun FlacCrc16GlobalCacheReadyForTest() -> Bool` — Reports whether the production FLAC CRC-16 cache published a table.
+- `pub fun NewFlacCrc16SlotForTest() -> ^FlacCrc16Slot` — Creates a fresh cold FLAC CRC-16 slot for concurrent initialization tests.
+- `pub fun FlacCrc16CheckSlotForTest(slot: ^FlacCrc16Slot) -> Bool` — Loads through a provided slot and verifies the table has 256 entries.
+- `pub fun FlacCrc16TryLockSlotForTest(slot: ^FlacCrc16Slot) -> Bool` — Acquires the slot lock for contention/fallback tests.
+- `pub fun FlacCrc16UnlockSlotForTest(slot: ^FlacCrc16Slot)` — Releases the slot lock acquired via `FlacCrc16TryLockSlotForTest`.
+- `pub fun FlacCrc16(data: List[U8], start: I64, endExclusive: I64) -> U16` — Computes the FLAC frame footer CRC-16 (polynomial `0x8005`, MSB-first, init `0x0000`)
+- `pub fun FlacMd5(data: List[U8]) -> List[U8]` — Computes the 16-byte RFC 1321 MD5 digest of `data`.
+- `pub fun InspectFlac(data: List[U8]) -> Result[FlacStreamInfo,AudioError]` — Inspects the FLAC `STREAMINFO` metadata block without decoding audio frames.
+- `pub fun DecodeFlac(data: List[U8]) -> Result[AudioBuffer,AudioError]` — Decodes an RFC 9639 FLAC bitstream into a normalized `AudioBuffer`.
+- `pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> Result[List[U8],AudioError]` — Encodes `buf` into an RFC 9639 compliant FLAC bitstream using explicit encoding options.
+- `pub fun EncodeFlac(buf: AudioBuffer) -> Result[List[U8],AudioError]` — Encodes `buf` into a standard 16-bit RFC 9639 FLAC bitstream.
+- `pub const OGG_FLAG_CONTINUED: U8` — Ogg page header flag indicating a continued packet from the previous page (`0x01`).
+- `pub const OGG_FLAG_BOS: U8` — Ogg page header flag indicating the first page (Beginning Of Stream) of a logical bitstream (`0x02`).
+- `pub const OGG_FLAG_EOS: U8` — Ogg page header flag indicating the last page (End Of Stream) of a logical bitstream (`0x04`).
+- `pub struct OggCrc32Slot { /* private fields */ }` — Shared lazy-init slot for the Ogg CRC-32 table (also testable in isolation).
+- `pub fun OggCrc32TryLockGlobalForTest() -> Bool` — Acquires the production Ogg CRC-32 cache lock for atomic contended-fallback tests.
+- `pub fun OggCrc32UnlockGlobalForTest()` — Releases the production Ogg CRC-32 cache lock acquired by `OggCrc32TryLockGlobalForTest`.
+- `pub fun OggCrc32ResetGlobalCacheForTest() -> Bool` — Clears the production Ogg CRC-32 cache under its atomic lock to create a cold state.
+- `pub fun OggCrc32GlobalCacheReadyForTest() -> Bool` — Reports whether the production Ogg CRC-32 cache published a table.
+- `pub fun NewOggCrc32SlotForTest() -> ^OggCrc32Slot` — Creates a fresh cold Ogg CRC slot for concurrent initialization tests.
+- `pub fun OggCrc32CheckSlotForTest(slot: ^OggCrc32Slot) -> Bool` — Loads through a provided slot and verifies the table has 256 entries.
+- `pub fun OggCrc32TryLockSlotForTest(slot: ^OggCrc32Slot) -> Bool` — Acquires the slot lock for contention/fallback tests.
+- `pub fun OggCrc32UnlockSlotForTest(slot: ^OggCrc32Slot)` — Releases the slot lock acquired via `OggCrc32TryLockSlotForTest`.
+- `pub fun OggCrc32(data: List[U8]) -> U32` — Computes the RFC 3533 OggS CRC-32 (non-reflected polynomial `0x04C11DB7`, init `0`, final XOR `0`).
+- `pub struct OggPage { pub version: U8 pub headerType: U8 pub granulePosition: I64 pub serialNumber: U32 pub sequenceNumber: U32 pub crcChecksum: U32 pub segmentTable: List[U8] pub body: List[U8] }` — Decoded RFC 3533 Ogg page.
+- `pub fun OggPage.IsContinued(self) -> Bool` — Returns `true` if the `CONTINUED` flag (`0x01`) is set.
+- `pub fun OggPage.IsBos(self) -> Bool` — Returns `true` if the `BOS` (Beginning Of Stream) flag (`0x02`) is set.
+- `pub fun OggPage.IsEos(self) -> Bool` — Returns `true` if the `EOS` (End Of Stream) flag (`0x04`) is set.
+- `pub fun OggPage.Encode(self) -> Result[List[U8],AudioError]` — Serializes this page into RFC 3533 wire bytes with a computed CRC-32 checksum.
+- `pub fun EncodeOggPage(page: OggPage) -> Result[List[U8],AudioError]` — Encodes a single `OggPage` into RFC 3533 `OggS` wire format with a freshly computed CRC-32.
+- `pub fun DecodeOggPageAt(data: List[U8], offset: I64) -> Result[AnonPos(OggPage,I64),AudioError]` — Decodes a single RFC 3533 `OggPage` starting at byte `offset`, returning `(page, nextOffset)`.
+- `pub fun DecodeOggPages(data: List[U8]) -> Result[List[OggPage],AudioError]` — Decodes all consecutive RFC 3533 `OggPage`s in `data`.
+- `pub struct OggPacket { pub data: List[U8] pub granulePosition: I64 pub bos: Bool pub eos: Bool pub serialNumber: U32 }` — A logical packet reconstructed from or written to an Ogg bitstream.
+- `pub struct OggPacketStream { pub serialNumber: U32 /* private fields */ }` — Stateful RFC 3533 Ogg logical packet stream reader and writer.
+- `pub fun NewOggPacketStream(serialNumber: U32) -> OggPacketStream` — Creates a new `OggPacketStream` writer for the given logical `serialNumber`.
+- `pub fun DecodeOggPacketStream(data: List[U8]) -> Result[OggPacketStream,AudioError]` — Decodes an Ogg byte stream into an `OggPacketStream` ready for packet iteration.
+- `pub fun OggPacketStream.WritePacket(var self, payload: List[U8], granulePosition: I64, eos: Bool) -> Result[Unit,AudioError]` — Appends a logical packet to the stream, automatically spanning pages if needed.
+- `pub fun OggPacketStream.Flush(var self)` — Flushes any buffered segments into an Ogg page.
+- `pub fun OggPacketStream.Encode(var self) -> Result[List[U8],AudioError]` — Flushes and encodes all pages in this stream into a complete Ogg byte sequence.
+- `pub fun OggPacketStream.Pages(self) -> List[OggPage]` — Returns all decoded or framed `OggPage`s in this stream.
+- `pub fun OggPacketStream.ReadPacket(var self) -> Option[OggPacket]` — Returns the next decoded `OggPacket`, or `.None` when all packets have been read.
+- `pub fun OggPacketStream.Packets(self) -> List[OggPacket]` — Returns all decoded packets in this stream.
+- `pub const WAV_FORMAT_PCM: I64` — RIFF WAVE format tag for linear integer PCM.
+- `pub const WAV_FORMAT_IEEE_FLOAT: I64` — RIFF WAVE format tag for IEEE 754 floating-point PCM.
+- `pub const WAV_FORMAT_EXTENSIBLE: I64` — RIFF WAVE extensible format tag (`WAVE_FORMAT_EXTENSIBLE`).
+- `pub struct WavInfo { pub formatTag: I64 pub channels: I64 pub sampleRate: I64 pub byteRate: I64 pub blockAlign: I64 pub bitsPerSample: I64 pub dataOffset: I64 pub dataSize: I64 pub frameCount: I64 }` — Parsed metadata from a RIFF WAVE header.
+- `pub fun DecodeF32Bits(bits: U32) -> F64` — Decodes a 32-bit IEEE 754 single-precision bit pattern into an exact `F64` (pure safe arithmetic).
+- `pub fun EncodeF32Bits(v: F64) -> U32` — Encodes an `F64` into an IEEE 754 binary32 bit pattern using round-to-nearest-even (pure safe arithmetic).
+- `pub fun InspectWav(data: List[U8]) -> Result[WavInfo,AudioError]` — Parses and validates RIFF WAVE container headers without decoding sample payloads.
+- `pub fun DecodeWav(data: List[U8]) -> Result[AudioBuffer,AudioError]` — Decodes a RIFF WAVE byte stream (PCM 8/16/24/32-bit or IEEE 754 32-bit float) into an `AudioBuffer`.
+- `pub fun EncodeWav8(buf: AudioBuffer) -> Result[List[U8],AudioError]` — Encodes `buf` as an 8-bit unsigned PCM RIFF WAVE file.
+- `pub fun EncodeWav16(buf: AudioBuffer) -> Result[List[U8],AudioError]` — Encodes `buf` as a 16-bit signed little-endian PCM RIFF WAVE file.
+- `pub fun EncodeWav24(buf: AudioBuffer) -> Result[List[U8],AudioError]` — Encodes `buf` as a 24-bit signed little-endian PCM RIFF WAVE file.
+- `pub fun EncodeWav32(buf: AudioBuffer) -> Result[List[U8],AudioError]` — Encodes `buf` as a 32-bit signed little-endian PCM RIFF WAVE file.
+- `pub fun EncodeWav32Float(buf: AudioBuffer) -> Result[List[U8],AudioError]` — Encodes `buf` as an IEEE 754 32-bit floating-point RIFF WAVE file (`formatTag = 3`).
+- `pub fun EncodeWav64Float(buf: AudioBuffer) -> Result[List[U8],AudioError]` — Encodes `buf` as an IEEE 754 64-bit floating-point RIFF WAVE file (`formatTag = 3`).
+
