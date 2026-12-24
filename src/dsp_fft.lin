@@ -200,20 +200,16 @@ fun FftSineTable(n: I64, cosTable: List[F64]) -> List[F64] {
 	table
 }
 
-fun FftCore(input: List[Complex], inverse: Bool) -> List[Complex] ! AudioError {
-	let n = input.Len()
-	if !IsPowerOfTwo(n) {
-		return .Err(.InvalidParameter("FFT input length must be a positive power of 2, got ${n}"))
-	}
-
-	// Copy with bit-reversal permutation
-	let buf: List[Complex] = []
+@NoGC
+unsafe fun FftCopyAndBitReverse(dstPtr: *Complex, srcPtr: *Complex, n: I64) {
 	var i: I64 = 0
 	for i < n {
-		buf.Push(input[i])
+		// SAFETY: caller guarantees dstPtr and srcPtr cover at least n Complex elements.
+		unsafe {
+			*(dstPtr + i) = *(srcPtr + i)
+		}
 		i += 1
 	}
-
 	var j: I64 = 0
 	var bi: I64 = 1
 	for bi < n {
@@ -224,18 +220,19 @@ fun FftCore(input: List[Complex], inverse: Bool) -> List[Complex] ! AudioError {
 		}
 		j = j ^ bit
 		if bi < j {
-			let tmp = buf[bi]
-			buf[bi] = buf[j]
-			buf[j] = tmp
+			// SAFETY: caller guarantees 0 <= bi < j < n and dstPtr covers n Complex elements.
+			unsafe {
+				let tmp = *(dstPtr + bi)
+				*(dstPtr + bi) = *(dstPtr + j)
+				*(dstPtr + j) = tmp
+			}
 		}
 		bi += 1
 	}
+}
 
-	// Iterative Cooley-Tukey butterfly stages using precomputed twiddle tables.
-	let sign = if inverse { 1.0 } else { -1.0 }
-	let cosTable = FftCosineTable(n)
-	let sinTable = FftSineTable(n, cosTable)
-	let tableSize = if n <= FFT_TWIDDLE_TABLE_SIZE { FFT_TWIDDLE_TABLE_SIZE } else { n }
+@NoGC
+unsafe fun FftButterflies(ptr: *Complex, cosPtr: *F64, sinPtr: *F64, n: I64, tableSize: I64, sign: F64) {
 	var size: I64 = 2
 	for size <= n {
 		let half = size >> 1
@@ -246,29 +243,73 @@ fun FftCore(input: List[Complex], inverse: Bool) -> List[Complex] ! AudioError {
 			for k < half {
 				let evenIdx = start + k
 				let oddIdx = evenIdx + half
-				let even = buf[evenIdx]
-				let odd = buf[oddIdx]
-				let wRe = cosTable[k * stride]
-				let wIm = sign * sinTable[k * stride]
+				let twIdx = k * stride
+				// SAFETY: caller guarantees ptr covers n Complex elements and cosPtr/sinPtr cover tableSize/2 F64 elements.
+				unsafe {
+					let even = *(ptr + evenIdx)
+					let odd = *(ptr + oddIdx)
+					let wRe = *(cosPtr + twIdx)
+					let wIm = sign * *(sinPtr + twIdx)
 
-				let tRe = wRe * odd.re - wIm * odd.im
-				let tIm = wRe * odd.im + wIm * odd.re
+					let tRe = wRe * odd.re - wIm * odd.im
+					let tIm = wRe * odd.im + wIm * odd.re
 
-				buf[evenIdx] = Complex{ re: even.re + tRe; im: even.im + tIm }
-				buf[oddIdx] = Complex{ re: even.re - tRe; im: even.im - tIm }
+					*(ptr + evenIdx) = Complex{ re: even.re + tRe; im: even.im + tIm }
+					*(ptr + oddIdx) = Complex{ re: even.re - tRe; im: even.im - tIm }
+				}
 				k += 1
 			}
 			start += size
 		}
 		size = size << 1
 	}
+}
 
-	if inverse {
-		let invN = 1.0 / n as F64
-		var k: I64 = 0
-		for k < n {
-			buf[k] = Complex{ re: buf[k].re * invN; im: buf[k].im * invN }
-			k += 1
+@NoGC
+unsafe fun FftScale(ptr: *Complex, n: I64, invN: F64) {
+	var k: I64 = 0
+	for k < n {
+		// SAFETY: caller guarantees ptr covers n Complex elements and k < n.
+		unsafe {
+			let c = *(ptr + k)
+			*(ptr + k) = Complex{ re: c.re * invN; im: c.im * invN }
+		}
+		k += 1
+	}
+}
+
+fun FftCore(input: List[Complex], inverse: Bool) -> List[Complex] ! AudioError {
+	let n = input.Len()
+	if !IsPowerOfTwo(n) {
+		return .Err(.InvalidParameter("FFT input length must be a positive power of 2, got ${n}"))
+	}
+
+	let buf = List[Complex].WithCapacity(n)
+	let sign = if inverse { 1.0 } else { -1.0 }
+	var cosTable: List[F64] = []
+	var sinTable: List[F64] = []
+	var tableSize = n
+	if n <= FFT_TWIDDLE_TABLE_SIZE {
+		let tw = FftTwiddle()
+		cosTable = tw.cos
+		sinTable = tw.sin
+		tableSize = FFT_TWIDDLE_TABLE_SIZE
+	} else {
+		cosTable = FftCosineTable(n)
+		sinTable = FftSineTable(n, cosTable)
+	}
+
+	fixed (buf, input, cosTable, sinTable) {
+		// SAFETY: buf has capacity >= n, input has len n, cosTable and sinTable have len >= tableSize / 2;
+		// all four lists are pinned by `fixed`.
+		unsafe {
+			let bp = buf.AsPtr()
+			FftCopyAndBitReverse(bp, input.AsPtr(), n)
+			FftButterflies(bp, cosTable.AsPtr(), sinTable.AsPtr(), n, tableSize, sign)
+			if inverse {
+				FftScale(bp, n, 1.0 / n as F64)
+			}
+			buf.SetLen(n)
 		}
 	}
 

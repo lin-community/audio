@@ -1,6 +1,7 @@
 //! Linear interpolation and anti-aliased Hann-windowed sinc audio resamplers.
 
 import core.math
+import core.simd
 
 // Default half-window when callers pass an invalid ResampleSinc halfWindow.
 const RESAMPLE_SINC_DEFAULT_HALF_WINDOW: I64 = 8
@@ -81,6 +82,147 @@ fun GcdI64(a: I64, b: I64) -> I64 {
 	}
 }
 
+@NoGC
+unsafe fun SincDotMonoInterior(srcPtr: *F64, rowPtr: *F64, taps: I64) -> F64 {
+	var acc0 = simd.F64x2.Zero()
+	var acc1 = simd.F64x2.Zero()
+	var j: I64 = 0
+	for j + 4 <= taps {
+		// SAFETY: caller guarantees srcPtr and rowPtr cover at least taps F64 elements and j + 4 <= taps.
+		unsafe {
+			let s0 = simd.F64x2.Load(srcPtr + j)
+			let w0 = simd.F64x2.Load(rowPtr + j)
+			acc0 = s0.Fma(w0, acc0)
+			let s1 = simd.F64x2.Load(srcPtr + j + 2)
+			let w1 = simd.F64x2.Load(rowPtr + j + 2)
+			acc1 = s1.Fma(w1, acc1)
+		}
+		j += 4
+	}
+	for j + 2 <= taps {
+		// SAFETY: caller guarantees srcPtr and rowPtr cover at least taps F64 elements and j + 2 <= taps.
+		unsafe {
+			let s = simd.F64x2.Load(srcPtr + j)
+			let w = simd.F64x2.Load(rowPtr + j)
+			acc0 = s.Fma(w, acc0)
+		}
+		j += 2
+	}
+	var sum = acc0.Add(acc1).Sum()
+	for j < taps {
+		// SAFETY: caller guarantees j < taps and both pointers cover taps F64 elements.
+		unsafe {
+			sum += *(srcPtr + j) * *(rowPtr + j)
+		}
+		j += 1
+	}
+	sum
+}
+
+@NoGC
+unsafe fun SincDotStereoInterior(srcPtr: *F64, rowPtr: *F64, taps: I64, dstPtr: *F64, invW: F64) {
+	var acc0 = simd.F64x2.Zero()
+	var acc1 = simd.F64x2.Zero()
+	var j: I64 = 0
+	for j + 4 <= taps {
+		// SAFETY: caller guarantees srcPtr covers taps * 2 stereo F64 samples and rowPtr covers taps weights.
+		unsafe {
+			let s0 = simd.F64x2.Load(srcPtr + j * 2)
+			let w0 = simd.F64x2.Splat(*(rowPtr + j))
+			acc0 = s0.Fma(w0, acc0)
+			let s1 = simd.F64x2.Load(srcPtr + j * 2 + 2)
+			let w1 = simd.F64x2.Splat(*(rowPtr + j + 1))
+			acc1 = s1.Fma(w1, acc1)
+			let s2 = simd.F64x2.Load(srcPtr + j * 2 + 4)
+			let w2 = simd.F64x2.Splat(*(rowPtr + j + 2))
+			acc0 = s2.Fma(w2, acc0)
+			let s3 = simd.F64x2.Load(srcPtr + j * 2 + 6)
+			let w3 = simd.F64x2.Splat(*(rowPtr + j + 3))
+			acc1 = s3.Fma(w3, acc1)
+		}
+		j += 4
+	}
+	for j < taps {
+		// SAFETY: caller guarantees srcPtr covers taps * 2 F64 samples and rowPtr covers taps weights.
+		unsafe {
+			let s = simd.F64x2.Load(srcPtr + j * 2)
+			let w = simd.F64x2.Splat(*(rowPtr + j))
+			acc0 = s.Fma(w, acc0)
+		}
+		j += 1
+	}
+	// SAFETY: caller guarantees dstPtr has space for 2 output F64 stereo samples.
+	unsafe {
+		acc0.Add(acc1).Mul(simd.F64x2.Splat(invW)).Store(dstPtr)
+	}
+}
+
+@NoGC
+unsafe fun ResampleSincTableKernel(srcPtr: *F64, kernelPtr: *F64, invSumsPtr: *F64, outPtr: *F64, accPtr: *F64, lastFrame: I64, ch: I64, hw: I64, taps: I64, wholeStep: I64, remStep: I64, denRate: I64, dstFrames: I64) {
+	var centerFloor: I64 = 0
+	var phaseRem: I64 = 0
+	var df: I64 = 0
+	for df < dstFrames {
+		let startK = centerFloor - hw + 1
+		let endK = centerFloor + hw
+		// SAFETY: caller guarantees kernelPtr covers denRate * taps and invSumsPtr covers denRate.
+		let rowPtr = unsafe { kernelPtr + phaseRem * taps }
+		let invW = unsafe { *(invSumsPtr + phaseRem) }
+		let outBase = df * ch
+		if startK >= 0 && endK <= lastFrame && ch == 1 {
+			// SAFETY: startK >= 0 and endK <= lastFrame ensure [startK, startK + taps) is in bounds.
+			unsafe {
+				*(outPtr + outBase) = SincDotMonoInterior(srcPtr + startK, rowPtr, taps) * invW
+			}
+		} else if startK >= 0 && endK <= lastFrame && ch == 2 {
+			// SAFETY: startK >= 0 and endK <= lastFrame ensure stereo [startK*2, (startK+taps)*2) is in bounds.
+			unsafe {
+				SincDotStereoInterior(srcPtr + startK * 2, rowPtr, taps, outPtr + outBase, invW)
+			}
+		} else {
+			// SAFETY: caller guarantees accPtr covers ch, srcPtr covers (lastFrame+1)*ch, outPtr covers dstFrames*ch.
+			unsafe {
+				var c: I64 = 0
+				for c < ch {
+					*(accPtr + c) = 0.0
+					c += 1
+				}
+				var j: I64 = 0
+				for j < taps {
+					let k = startK + j
+					let clampedK = if k < 0 {
+						0
+					} else if k > lastFrame {
+						lastFrame
+					} else {
+						k
+					}
+					let w = *(rowPtr + j)
+					let base = clampedK * ch
+					var ci: I64 = 0
+					for ci < ch {
+						*(accPtr + ci) = *(accPtr + ci) + *(srcPtr + base + ci) * w
+						ci += 1
+					}
+					j += 1
+				}
+				var ci: I64 = 0
+				for ci < ch {
+					*(outPtr + outBase + ci) = *(accPtr + ci) * invW
+					ci += 1
+				}
+			}
+		}
+		centerFloor += wholeStep
+		phaseRem += remStep
+		if phaseRem >= denRate {
+			phaseRem -= denRate
+			centerFloor += 1
+		}
+		df += 1
+	}
+}
+
 /// Resamples `buf` to `targetSampleRate` using a Hann-windowed sinc kernel with anti-aliasing cutoff.
 pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -> AudioBuffer ! AudioError {
 	if targetSampleRate <= 0 {
@@ -106,9 +248,10 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 	let ch = buf.channels
 	let hwF = hw as F64
 	let lastFrame = srcFrames - 1
-	let out: List[F64] = []
+	let totalOut = dstFrames * ch
+	let out = List[F64].WithCapacity(totalOut)
 	// Reused per-frame per-channel accumulators (no per-frame allocation).
-	let acc: List[F64] = []
+	let acc = List[F64].WithCapacity(ch)
 	var ac: I64 = 0
 	for ac < ch {
 		acc.Push(0.0)
@@ -124,18 +267,46 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 	let denRate = targetSampleRate / g
 	let taps = hw * 2
 	if denRate <= MAX_SINC_TABLE_PHASES && taps * denRate <= MAX_SINC_TABLE_ENTRIES && dstFrames >= denRate {
-		let kernel: List[F64] = []
-		let invSums: List[F64] = []
+		// Factor out per-tap trig terms via angle-addition identities:
+		//   sin(pi*c*(p - k)) = sin(pi*c*p)*cos(pi*c*k) - cos(pi*c*p)*sin(pi*c*k)
+		//   cos(pi*(p - k)/hw) = cos(pi*p/hw)*cos(pi*k/hw) + sin(pi*p/hw)*sin(pi*k/hw)
+		// This reduces trig calls from denRate*taps to denRate+taps with exact F64 accuracy.
+		let piOverHw = math.PI / hwF
+		let piCutoff = math.PI * cutoff
+		let winCosOff = List[F64].WithCapacity(taps)
+		let winSinOff = List[F64].WithCapacity(taps)
+		let sincCosOff = List[F64].WithCapacity(taps)
+		let sincSinOff = List[F64].WithCapacity(taps)
+		let offsets = List[F64].WithCapacity(taps)
+		var tj: I64 = 0
+		for tj < taps {
+			let offF = (tj - hw + 1) as F64
+			offsets.Push(offF)
+			let wa = piOverHw * offF
+			winCosOff.Push(math.Cos(wa))
+			winSinOff.Push(math.Sin(wa))
+			let sa = piCutoff * offF
+			sincCosOff.Push(math.Cos(sa))
+			sincSinOff.Push(math.Sin(sa))
+			tj += 1
+		}
+
+		let kernel = List[F64].WithCapacity(denRate * taps)
+		let invSums = List[F64].WithCapacity(denRate)
 		var phaseIdx: I64 = 0
 		for phaseIdx < denRate {
 			let p = phaseIdx as F64 / denRate as F64
+			let winCosP = math.Cos(piOverHw * p)
+			let winSinP = math.Sin(piOverHw * p)
+			let sincCosP = math.Cos(piCutoff * p)
+			let sincSinP = math.Sin(piCutoff * p)
 			var weightSum = 0.0
 			var j: I64 = 0
 			for j < taps {
-				let offset = j - hw + 1
-				let d = p - offset as F64
-				let win = 0.5 * (1.0 + math.Cos(math.PI * d / hwF))
-				let w = cutoff * Sinc(d * cutoff) * win
+				let d = p - offsets[j]
+				let win = 0.5 * (1.0 + (winCosP * winCosOff[j] + winSinP * winSinOff[j]))
+				let sincTerm = if math.Abs(d * cutoff) < 1e-12 { cutoff } else { (sincSinP * sincCosOff[j] - sincCosP * sincSinOff[j]) / (math.PI * d) }
+				let w = sincTerm * win
 				kernel.Push(w)
 				weightSum += w
 				j += 1
@@ -146,49 +317,14 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 
 		let wholeStep = numRate / denRate
 		let remStep = numRate % denRate
-		var centerFloor: I64 = 0
-		var phaseRem: I64 = 0
-		var df: I64 = 0
-		for df < dstFrames {
-			var c: I64 = 0
-			for c < ch {
-				acc[c] = 0.0
-				c += 1
+		fixed (buf.samples, kernel, invSums, out, acc) {
+			// SAFETY: all 5 lists are pinned by `fixed` with exact checked sizes:
+			// buf.samples >= (lastFrame+1)*ch, kernel == denRate*taps, invSums == denRate,
+			// out cap >= dstFrames*ch, acc len == ch.
+			unsafe {
+				ResampleSincTableKernel(buf.samples.AsPtr(), kernel.AsPtr(), invSums.AsPtr(), out.AsPtr(), acc.AsPtr(), lastFrame, ch, hw, taps, wholeStep, remStep, denRate, dstFrames)
+				out.SetLen(totalOut)
 			}
-			let rowBase = phaseRem * taps
-			var j: I64 = 0
-			for j < taps {
-				let offset = j - hw + 1
-				let k = centerFloor + offset
-				let clampedK = if k < 0 {
-					0
-				} else if k > lastFrame {
-					lastFrame
-				} else {
-					k
-				}
-				let w = kernel[rowBase + j]
-				let base = clampedK * ch
-				var ci: I64 = 0
-				for ci < ch {
-					acc[ci] = acc[ci] + buf.samples[base + ci] * w
-					ci += 1
-				}
-				j += 1
-			}
-			let invW = invSums[phaseRem]
-			var ci: I64 = 0
-			for ci < ch {
-				out.Push(acc[ci] * invW)
-				ci += 1
-			}
-			centerFloor += wholeStep
-			phaseRem += remStep
-			if phaseRem >= denRate {
-				phaseRem -= denRate
-				centerFloor += 1
-			}
-			df += 1
 		}
 		return .Ok(AudioBuffer{ sampleRate: targetSampleRate; channels: ch; samples: out })
 	}

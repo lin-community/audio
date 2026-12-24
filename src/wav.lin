@@ -357,29 +357,99 @@ fun ValidateEncodeWav(buf: AudioBuffer) -> Unit ! AudioError {
 	.Ok(.())
 }
 
-fun WriteWavHeader(out: List[U8], formatTag: I64, channels: I64, sampleRate: I64, bitsPerSample: I64, dataSize: I64) {
-	let blockAlign = channels * (bitsPerSample / 8)
-	let byteRate = sampleRate * blockAlign
-	let pad = dataSize & 1
-	let riffSize = 36 + dataSize + pad
+@NoGC
+unsafe fun StoreLe32(dst: *U8, v: U32) {
+	// SAFETY: caller guarantees dst has at least 4 writable bytes.
+	unsafe {
+		*(dst + 0) = (v & 0xFFu32) as U8
+		*(dst + 1) = (v >> 8u32 & 0xFFu32) as U8
+		*(dst + 2) = (v >> 16u32 & 0xFFu32) as U8
+		*(dst + 3) = (v >> 24u32 & 0xFFu32) as U8
+	}
+}
 
-	// "RIFF"
-	PushAscii4(out, 0x52 as U8, 0x49 as U8, 0x46 as U8, 0x46 as U8)
-	PushLeU32(out, riffSize as U32)
-	// "WAVE"
-	PushAscii4(out, 0x57 as U8, 0x41 as U8, 0x56 as U8, 0x45 as U8)
-	// "fmt "
-	PushAscii4(out, 0x66 as U8, 0x6D as U8, 0x74 as U8, 0x20 as U8)
-	PushLeU32(out, 16 as U32)
-	PushLeU16(out, formatTag)
-	PushLeU16(out, channels)
-	PushLeU32(out, sampleRate as U32)
-	PushLeU32(out, byteRate as U32)
-	PushLeU16(out, blockAlign)
-	PushLeU16(out, bitsPerSample)
-	// "data"
-	PushAscii4(out, 0x64 as U8, 0x61 as U8, 0x74 as U8, 0x61 as U8)
-	PushLeU32(out, dataSize as U32)
+@NoGC
+unsafe fun WriteWavHeaderPtr(dst: *U8, formatTag: I64, channels: I64, sampleRate: I64, bitsPerSample: I64, dataSize: I64) {
+	let blockAlign = channels * (bitsPerSample / 8)
+	let riffSize = (36 + dataSize + (dataSize & 1)) as U32
+	// SAFETY: caller guarantees dst has at least 44 writable bytes for the RIFF WAVE header.
+	unsafe {
+		StoreLe32(dst + 0, 0x46464952u32) // "RIFF"
+		StoreLe32(dst + 4, riffSize)
+		StoreLe32(dst + 8, 0x45564157u32) // "WAVE"
+		StoreLe32(dst + 12, 0x20746D66u32) // "fmt "
+		StoreLe32(dst + 16, 16u32)
+		StoreLe32(dst + 20, (formatTag & 0xFFFF | channels << 16) as U32)
+		StoreLe32(dst + 24, sampleRate as U32)
+		StoreLe32(dst + 28, (sampleRate * blockAlign) as U32)
+		StoreLe32(dst + 32, (blockAlign & 0xFFFF | bitsPerSample << 16) as U32)
+		StoreLe32(dst + 36, 0x61746164u32) // "data"
+		StoreLe32(dst + 40, dataSize as U32)
+	}
+}
+
+fun NewWavBuffer(buf: AudioBuffer, formatTag: I64, bitsPerSample: I64, dataSize: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(44 + dataSize + (dataSize & 1))
+	fixed (out) {
+		// SAFETY: out has capacity >= 44 + dataSize + (dataSize & 1) for the 44-byte WAV header.
+		unsafe {
+			WriteWavHeaderPtr(out.AsPtr(), formatTag, buf.channels, buf.sampleRate, bitsPerSample, dataSize)
+			out.SetLen(44)
+		}
+	}
+	out
+}
+
+@NoGC
+fun QuantizePcmScaled(s: F64, scale: F64) -> I64 {
+	if s != s { return 0 }
+	let scaled = ClampSample(s) * scale
+	let t = scaled as I64
+	let diff = scaled - t as F64
+	if diff >= 0.5 {
+		t + 1
+	} else if diff <= -0.5 {
+		t - 1
+	} else {
+		t
+	}
+}
+
+@NoGC
+unsafe fun EncodeWav16PcmKernel(dst: *U8, src: *F64, n: I64) {
+	var i: I64 = 0
+	var off: I64 = 0
+	for i < n {
+		// SAFETY: caller guarantees src covers at least n F64 elements and dst covers at least n * 2 bytes.
+		unsafe {
+			let raw = QuantizePcmScaled(*(src + i), 32768.0)
+			let q = if raw < -32768 {
+				-32768
+			} else if raw > 32767 {
+				32767
+			} else {
+				raw
+			}
+			*(dst + off) = (q & 0xFF) as U8
+			*(dst + off + 1) = (q >> 8 & 0xFF) as U8
+		}
+		i += 1
+		off += 2
+	}
+}
+
+@NoGC
+unsafe fun EncodeWav8PcmKernel(dst: *U8, src: *F64, n: I64) {
+	var i: I64 = 0
+	for i < n {
+		// SAFETY: caller guarantees src covers at least n F64 elements and dst covers at least n bytes.
+		unsafe {
+			let s = *(src + i)
+			let q = if s != s { 128 } else { math.ClampI64(QuantizePcmScaled(s, 128.0) + 128, 0, 255) }
+			*(dst + i) = q as U8
+		}
+		i += 1
+	}
 }
 
 /// Encodes `buf` as an 8-bit unsigned PCM RIFF WAVE file.
@@ -388,18 +458,23 @@ pub fun EncodeWav8(buf: AudioBuffer) -> List[U8] ! AudioError {
 		.Ok(_) => {}
 		.Err(e) => return .Err(e)
 	}
-	let dataSize = buf.samples.Len()
-	let out: List[U8] = []
-	WriteWavHeader(out, WAV_FORMAT_PCM, buf.channels, buf.sampleRate, 8, dataSize)
-	var i: I64 = 0
-	for i < buf.samples.Len() {
-		let clamped = ClampSample(buf.samples[i])
-		let q = math.ClampI64(math.Round(clamped * 128.0) as I64 + 128, 0, 255)
-		out.Push(q as U8)
-		i += 1
-	}
-	if dataSize & 1 != 0 {
-		out.Push(0 as U8)
+	let n = buf.samples.Len()
+	let pad = n & 1
+	let totalBytes = 44 + n + pad
+	let out = List[U8].WithCapacity(totalBytes)
+	fixed (out, buf.samples) {
+		// SAFETY: out has capacity >= totalBytes and buf.samples has length n; both pinned by `fixed`.
+		unsafe {
+			let op = out.AsPtr()
+			WriteWavHeaderPtr(op, WAV_FORMAT_PCM, buf.channels, buf.sampleRate, 8, n)
+			if n > 0 {
+				EncodeWav8PcmKernel(op + 44, buf.samples.AsPtr(), n)
+			}
+			if pad != 0 {
+				*(op + 44 + n) = 0 as U8
+			}
+			out.SetLen(totalBytes)
+		}
 	}
 	.Ok(out)
 }
@@ -410,15 +485,20 @@ pub fun EncodeWav16(buf: AudioBuffer) -> List[U8] ! AudioError {
 		.Ok(_) => {}
 		.Err(e) => return .Err(e)
 	}
-	let dataSize = buf.samples.Len() * 2
-	let out: List[U8] = []
-	WriteWavHeader(out, WAV_FORMAT_PCM, buf.channels, buf.sampleRate, 16, dataSize)
-	var i: I64 = 0
-	for i < buf.samples.Len() {
-		let clamped = ClampSample(buf.samples[i])
-		let q = math.ClampI64(math.Round(clamped * 32768.0) as I64, -32768, 32767)
-		PushLeU16(out, q)
-		i += 1
+	let n = buf.samples.Len()
+	let dataSize = n * 2
+	let totalBytes = 44 + dataSize
+	let out = List[U8].WithCapacity(totalBytes)
+	fixed (out, buf.samples) {
+		// SAFETY: out has capacity >= totalBytes and buf.samples has length n; both pinned by `fixed`.
+		unsafe {
+			let op = out.AsPtr()
+			WriteWavHeaderPtr(op, WAV_FORMAT_PCM, buf.channels, buf.sampleRate, 16, dataSize)
+			if n > 0 {
+				EncodeWav16PcmKernel(op + 44, buf.samples.AsPtr(), n)
+			}
+			out.SetLen(totalBytes)
+		}
 	}
 	.Ok(out)
 }
@@ -429,13 +509,12 @@ pub fun EncodeWav24(buf: AudioBuffer) -> List[U8] ! AudioError {
 		.Ok(_) => {}
 		.Err(e) => return .Err(e)
 	}
-	let dataSize = buf.samples.Len() * 3
-	let out: List[U8] = []
-	WriteWavHeader(out, WAV_FORMAT_PCM, buf.channels, buf.sampleRate, 24, dataSize)
+	let n = buf.samples.Len()
+	let dataSize = n * 3
+	let out = NewWavBuffer(buf, WAV_FORMAT_PCM, 24, dataSize)
 	var i: I64 = 0
-	for i < buf.samples.Len() {
-		let clamped = ClampSample(buf.samples[i])
-		let q = math.ClampI64(math.Round(clamped * 8388608.0) as I64, -8388608, 8388607)
+	for i < n {
+		let q = math.ClampI64(math.Round(ClampSample(buf.samples[i]) * 8388608.0) as I64, -8388608, 8388607)
 		PushLeU24(out, q)
 		i += 1
 	}
@@ -451,13 +530,11 @@ pub fun EncodeWav32(buf: AudioBuffer) -> List[U8] ! AudioError {
 		.Ok(_) => {}
 		.Err(e) => return .Err(e)
 	}
-	let dataSize = buf.samples.Len() * 4
-	let out: List[U8] = []
-	WriteWavHeader(out, WAV_FORMAT_PCM, buf.channels, buf.sampleRate, 32, dataSize)
+	let n = buf.samples.Len()
+	let out = NewWavBuffer(buf, WAV_FORMAT_PCM, 32, n * 4)
 	var i: I64 = 0
-	for i < buf.samples.Len() {
-		let clamped = ClampSample(buf.samples[i])
-		let q = math.ClampI64(math.Round(clamped * 2147483648.0) as I64, -2147483648, 2147483647)
+	for i < n {
+		let q = math.ClampI64(math.Round(ClampSample(buf.samples[i]) * 2147483648.0) as I64, -2147483648, 2147483647)
 		PushLeU32(out, q as U32)
 		i += 1
 	}
@@ -470,11 +547,10 @@ pub fun EncodeWav32Float(buf: AudioBuffer) -> List[U8] ! AudioError {
 		.Ok(_) => {}
 		.Err(e) => return .Err(e)
 	}
-	let dataSize = buf.samples.Len() * 4
-	let out: List[U8] = []
-	WriteWavHeader(out, WAV_FORMAT_IEEE_FLOAT, buf.channels, buf.sampleRate, 32, dataSize)
+	let n = buf.samples.Len()
+	let out = NewWavBuffer(buf, WAV_FORMAT_IEEE_FLOAT, 32, n * 4)
 	var i: I64 = 0
-	for i < buf.samples.Len() {
+	for i < n {
 		PushLeU32(out, EncodeF32Bits(buf.samples[i]))
 		i += 1
 	}
@@ -487,11 +563,10 @@ pub fun EncodeWav64Float(buf: AudioBuffer) -> List[U8] ! AudioError {
 		.Ok(_) => {}
 		.Err(e) => return .Err(e)
 	}
-	let dataSize = buf.samples.Len() * 8
-	let out: List[U8] = []
-	WriteWavHeader(out, WAV_FORMAT_IEEE_FLOAT, buf.channels, buf.sampleRate, 64, dataSize)
+	let n = buf.samples.Len()
+	let out = NewWavBuffer(buf, WAV_FORMAT_IEEE_FLOAT, 64, n * 8)
 	var i: I64 = 0
-	for i < buf.samples.Len() {
+	for i < n {
 		PushLeU64(out, WavF64ToBits(buf.samples[i]))
 		i += 1
 	}

@@ -1,0 +1,355 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun ScalarSincRef(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -> AudioBuffer {
+	let hw = if halfWindow < 2 { 8 } else { halfWindow }
+	let srcFrames = buf.FrameCount()
+	let ratio = buf.sampleRate as F64 / targetSampleRate as F64
+	let cutoff = math.Min(1.0, targetSampleRate as F64 / buf.sampleRate as F64)
+	var dstFrames = math.Round(srcFrames as F64 / ratio) as I64
+	if dstFrames < 1 {
+		dstFrames = 1
+	}
+	let ch = buf.channels
+	let hwF = hw as F64
+	let lastFrame = srcFrames - 1
+	let out: List[F64] = []
+	var df: I64 = 0
+	for df < dstFrames {
+		let center = df as F64 * ratio
+		let centerFloor = math.Floor(center) as I64
+		var acc: List[F64] = []
+		var c: I64 = 0
+		for c < ch {
+			acc.Push(0.0)
+			c += 1
+		}
+		var weightSum = 0.0
+		var k = centerFloor - hw + 1
+		for k <= centerFloor + hw {
+			let d = center - k as F64
+			if math.Abs(d) <= hwF {
+				let win = 0.5 * (1.0 + math.Cos(math.PI * d / hwF))
+				let x = d * cutoff
+				let s = if math.Abs(x) < 1e-12 { 1.0 } else { math.Sin(math.PI * x) / (math.PI * x) }
+				let w = cutoff * s * win
+				weightSum += w
+				let clampedK = if k < 0 {
+					0
+				} else if k > lastFrame {
+					lastFrame
+				} else {
+					k
+				}
+				var ci: I64 = 0
+				for ci < ch {
+					acc[ci] = acc[ci] + buf.samples[clampedK * ch + ci] * w
+					ci += 1
+				}
+			}
+			k += 1
+		}
+		let invW = if math.Abs(weightSum) > 1e-12 { 1.0 / weightSum } else { 1.0 }
+		var ci: I64 = 0
+		for ci < ch {
+			out.Push(acc[ci] * invW)
+			ci += 1
+		}
+		df += 1
+	}
+	AudioBuffer{ sampleRate: targetSampleRate; channels: ch; samples: out }
+}
+
+fun ScalarWavHeaderRef(out: List[U8], formatTag: I64, channels: I64, sampleRate: I64, bitsPerSample: I64, dataSize: I64) {
+	let blockAlign = channels * (bitsPerSample / 8)
+	let byteRate = sampleRate * blockAlign
+	let riffSize = 36 + dataSize + (dataSize & 1)
+	PushAscii4(out, 0x52 as U8, 0x49 as U8, 0x46 as U8, 0x46 as U8)
+	PushLeU32(out, riffSize as U32)
+	PushAscii4(out, 0x57 as U8, 0x41 as U8, 0x56 as U8, 0x45 as U8)
+	PushAscii4(out, 0x66 as U8, 0x6D as U8, 0x74 as U8, 0x20 as U8)
+	PushLeU32(out, 16 as U32)
+	PushLeU16(out, formatTag)
+	PushLeU16(out, channels)
+	PushLeU32(out, sampleRate as U32)
+	PushLeU32(out, byteRate as U32)
+	PushLeU16(out, blockAlign)
+	PushLeU16(out, bitsPerSample)
+	PushAscii4(out, 0x64 as U8, 0x61 as U8, 0x74 as U8, 0x61 as U8)
+	PushLeU32(out, dataSize as U32)
+}
+
+fun MakePatternSamples(n: I64, seed: F64) -> List[F64] {
+	let out: List[F64] = []
+	var i: I64 = 0
+	for i < n {
+		out.Push(math.Sin(i as F64 * 0.17 + seed) * 0.9 + math.Cos(i as F64 * 0.05) * 0.1)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestMixIntoSimdMatchesScalar(t: ^testing.Test) {
+	let lengths: List[I64] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257]
+	let gain = 0.375
+	var li: I64 = 0
+	for li < lengths.Len() {
+		let n = lengths[li]
+		let aSamples = MakePatternSamples(n, 0.25)
+		let bSamples = MakePatternSamples(n, 1.5)
+		let expected: List[F64] = []
+		var i: I64 = 0
+		for i < n {
+			expected.Push(aSamples[i] + bSamples[i] * gain)
+			i += 1
+		}
+		let dst = AudioBuffer{ sampleRate: 48000; channels: 1; samples: aSamples }
+		let src = AudioBuffer{ sampleRate: 48000; channels: 1; samples: bSamples }
+		let out = match MixInto(dst, src, gain) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.Message())
+				return
+			}
+		}
+		t.Equal(out.samples.Len(), n)
+		var j: I64 = 0
+		for j < n {
+			let diff = math.Abs(out.samples[j] - expected[j])
+			t.Assert(diff <= 1e-5, "MixInto len=${n} idx=${j} diff=${diff}")
+			t.Assert(diff <= 1e-12, "MixInto exact len=${n} idx=${j} diff=${diff}")
+			j += 1
+		}
+		li += 1
+	}
+
+	// Self-aliasing mix: MixInto(x, x, 0.5) doubles scaled values cleanly.
+	let selfSamples = MakePatternSamples(19, -0.3)
+	let selfCopy = MakePatternSamples(19, -0.3)
+	let selfBuf = AudioBuffer{ sampleRate: 48000; channels: 1; samples: selfSamples }
+	match MixInto(selfBuf, selfBuf, 0.5) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	var k: I64 = 0
+	for k < 19 {
+		t.Assert(math.Abs(selfBuf.samples[k] - selfCopy[k] * 1.5) <= 1e-12, "self MixInto idx=${k}")
+		k += 1
+	}
+
+	// Unequal lengths leave trailing destination samples untouched.
+	let longDst = AudioBuffer{
+		sampleRate: 48000
+		channels: 1
+		samples: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+	}
+	let shortSrc = AudioBuffer{ sampleRate: 48000; channels: 1; samples: [0.5, 0.5, 0.5] }
+	match MixInto(longDst, shortSrc, 2.0) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Assert(math.Abs(longDst.samples[0] - 2.0) <= 1e-12, "unequal MixInto[0]")
+	t.Assert(math.Abs(longDst.samples[2] - 4.0) <= 1e-12, "unequal MixInto[2]")
+	t.Assert(math.Abs(longDst.samples[3] - 4.0) <= 1e-12, "unequal MixInto[3] unchanged")
+	t.Assert(math.Abs(longDst.samples[6] - 7.0) <= 1e-12, "unequal MixInto[6] unchanged")
+}
+
+@Test
+fun TestApplyGainSimdMatchesScalar(t: ^testing.Test) {
+	let lengths: List[I64] = [0, 1, 2, 3, 4, 5, 7, 17, 129]
+	let gain = -0.731
+	var li: I64 = 0
+	for li < lengths.Len() {
+		let n = lengths[li]
+		let samples = MakePatternSamples(n, 0.7)
+		let buf = AudioBuffer{ sampleRate: 44100; channels: 1; samples: samples }
+		let out = buf.ApplyGain(gain)
+		t.Equal(out.samples.Len(), n)
+		var i: I64 = 0
+		for i < n {
+			let diff = math.Abs(out.samples[i] - samples[i] * gain)
+			t.Assert(diff <= 1e-5, "ApplyGain len=${n} idx=${i} diff=${diff}")
+			t.Assert(diff <= 1e-12, "ApplyGain exact len=${n} idx=${i} diff=${diff}")
+			i += 1
+		}
+		li += 1
+	}
+}
+
+@Test
+fun TestResampleSincSimdMatchesScalar(t: ^testing.Test) {
+	// 1. Mono rational-phase kernel table path (16000 -> 8000, odd taps hw=7 -> 14 taps exercises tail).
+	let mono16 = Sine(440.0, 16000, 320, 0.8)
+	let outMono = match ResampleSinc(mono16, 8000, 7) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let refMono = ScalarSincRef(mono16, 8000, 7)
+	t.Equal(outMono.samples.Len(), refMono.samples.Len())
+	var i: I64 = 0
+	for i < refMono.samples.Len() {
+		let diff = math.Abs(outMono.samples[i] - refMono.samples[i])
+		t.Assert(diff <= 1e-5, "mono sinc idx=${i} diff=${diff}")
+		i += 1
+	}
+
+	// 2. Stereo rational-phase kernel table path (44100 -> 32000, hw=8 -> 16 taps).
+	let sL = MakePatternSamples(882, 0.1)
+	let sR = MakePatternSamples(882, 1.3)
+	let stereoSamples: List[F64] = []
+	var f: I64 = 0
+	for f < 882 {
+		stereoSamples.Push(sL[f])
+		stereoSamples.Push(sR[f])
+		f += 1
+	}
+	let stereo44 = AudioBuffer{ sampleRate: 44100; channels: 2; samples: stereoSamples }
+	let outStereo = match ResampleSinc(stereo44, 32000, 8) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let refStereo = ScalarSincRef(stereo44, 32000, 8)
+	t.Equal(outStereo.samples.Len(), refStereo.samples.Len())
+	var j: I64 = 0
+	for j < refStereo.samples.Len() {
+		let diff = math.Abs(outStereo.samples[j] - refStereo.samples[j])
+		t.Assert(diff <= 1e-5, "stereo sinc 44.1->32 idx=${j} diff=${diff}")
+		j += 1
+	}
+
+	// 3. Stereo with non-multiple-of-4 taps (hw=5 -> 10 taps exercises scalar tail).
+	let outStereoTail = match ResampleSinc(stereo44, 32000, 5) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let refStereoTail = ScalarSincRef(stereo44, 32000, 5)
+	t.Equal(outStereoTail.samples.Len(), refStereoTail.samples.Len())
+	var k: I64 = 0
+	for k < refStereoTail.samples.Len() {
+		let diff = math.Abs(outStereoTail.samples[k] - refStereoTail.samples[k])
+		t.Assert(diff <= 1e-5, "stereo sinc tail idx=${k} diff=${diff}")
+		k += 1
+	}
+}
+
+@Test
+fun TestFftNoGcMatchesNaiveDft(t: ^testing.Test) {
+	let n: I64 = 64
+	let input: List[Complex] = []
+	var i: I64 = 0
+	for i < n {
+		input.Push(Complex{ re: math.Sin(i as F64 * 0.29); im: math.Cos(i as F64 * 0.41) * 0.5 })
+		i += 1
+	}
+	let got = match Fft(input) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	var k: I64 = 0
+	for k < n {
+		var sumRe = 0.0
+		var sumIm = 0.0
+		var m: I64 = 0
+		for m < n {
+			let ang = -math.TAU * (k * m) as F64 / n as F64
+			let c = math.Cos(ang)
+			let s = math.Sin(ang)
+			sumRe += input[m].re * c - input[m].im * s
+			sumIm += input[m].re * s + input[m].im * c
+			m += 1
+		}
+		t.Assert(math.Abs(got[k].re - sumRe) <= 1e-9, "FFT re[${k}]")
+		t.Assert(math.Abs(got[k].im - sumIm) <= 1e-9, "FFT im[${k}]")
+		k += 1
+	}
+	let roundTrip = match Ifft(got) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	var r: I64 = 0
+	for r < n {
+		t.Assert(math.Abs(roundTrip[r].re - input[r].re) <= 1e-12, "IFFT re[${r}]")
+		t.Assert(math.Abs(roundTrip[r].im - input[r].im) <= 1e-12, "IFFT im[${r}]")
+		r += 1
+	}
+}
+
+@Test
+fun TestWavEncodeByteExactEquivalence(t: ^testing.Test) {
+	// Edge cases including clipping, half-way ties, ulp-below-half, and alternating stereo signs.
+	let edgeSamples: List[F64] = [-2.0, -1.0, -0.99999, -0.5 / 32768.0, -0.49999 / 32768.0, 0.0, 0.49999 / 32768.0, 0.49999999999999994 / 32768.0, 0.5 / 32768.0, 1.0 - 1.0 / 32768.0, 1.0, 2.0]
+	let edgeBuf = AudioBuffer{ sampleRate: 48000; channels: 2; samples: edgeSamples }
+
+	// Build scalar reference WAV16.
+	let ref16: List[U8] = []
+	ScalarWavHeaderRef(ref16, WAV_FORMAT_PCM, edgeBuf.channels, edgeBuf.sampleRate, 16, edgeSamples.Len() * 2)
+	var i: I64 = 0
+	for i < edgeSamples.Len() {
+		let q = math.ClampI64(math.Round(ClampSample(edgeSamples[i]) * 32768.0) as I64, -32768, 32767)
+		PushLeU16(ref16, q)
+		i += 1
+	}
+	let got16 = match EncodeWav16(edgeBuf) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(got16.Len(), ref16.Len())
+	var b: I64 = 0
+	for b < ref16.Len() {
+		t.Equal(got16[b], ref16[b])
+		b += 1
+	}
+
+	// Build scalar reference WAV8 (including odd sample count padding byte).
+	let oddSamples = MakePatternSamples(17, 0.4)
+	let oddBuf = AudioBuffer{ sampleRate: 44100; channels: 1; samples: oddSamples }
+	let ref8: List[U8] = []
+	ScalarWavHeaderRef(ref8, WAV_FORMAT_PCM, oddBuf.channels, oddBuf.sampleRate, 8, oddSamples.Len())
+	var j: I64 = 0
+	for j < oddSamples.Len() {
+		let q = math.ClampI64(math.Round(ClampSample(oddSamples[j]) * 128.0) as I64 + 128, 0, 255)
+		ref8.Push(q as U8)
+		j += 1
+	}
+	ref8.Push(0 as U8)
+	let got8 = match EncodeWav8(oddBuf) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(got8.Len(), ref8.Len())
+	var k: I64 = 0
+	for k < ref8.Len() {
+		t.Equal(got8[k], ref8[k])
+		k += 1
+	}
+}

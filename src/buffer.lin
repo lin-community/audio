@@ -1,9 +1,7 @@
 //! Core audio buffer representation, error types, and channel/sample utilities.
 
 import core.math
-
-// WORKAROUND(lin): ISSUE-019 — `List[T]` exposes no reserve/WithCapacity/bulk-append
-// API, so dynamically sized PCM/sample buffers remain direct `Push` loops.
+import core.simd
 
 /// Errors returned by audio buffer operations, codecs, and DSP routines.
 pub enum AudioError {
@@ -209,11 +207,17 @@ def AudioBuffer {
 	/// Returns a new buffer with all samples scaled by linear factor `gain`.
 
 	pub fun ApplyGain(self, gain: F64) -> AudioBuffer {
-		let out: List[F64] = []
-		var i: I64 = 0
-		for i < self.samples.Len() {
-			out.Push(self.samples[i] * gain)
-			i += 1
+		let n = self.samples.Len()
+		if n == 0 {
+			return AudioBuffer{ sampleRate: self.sampleRate; channels: self.channels; samples: [] }
+		}
+		let out = List[F64].WithCapacity(n)
+		fixed (out, self.samples) {
+			// SAFETY: out has capacity >= n and self.samples has length n; both are pinned by `fixed`.
+			unsafe {
+				ApplyGainF64Kernel(out.AsPtr(), self.samples.AsPtr(), n, gain)
+				out.SetLen(n)
+			}
 		}
 		AudioBuffer{ sampleRate: self.sampleRate; channels: self.channels; samples: out }
 	}
@@ -285,6 +289,68 @@ pub fun Concat(a: AudioBuffer, b: AudioBuffer) -> AudioBuffer ! AudioError {
 	.Ok(AudioBuffer{ sampleRate: a.sampleRate; channels: a.channels; samples: out })
 }
 
+@NoGC
+unsafe fun MixIntoF64Kernel(dstPtr: *F64, srcPtr: *F64, lim: I64, gain: F64) {
+	let gainVec = simd.F64x2.Splat(gain)
+	var i: I64 = 0
+	for i + 4 <= lim {
+		// SAFETY: caller guarantees dstPtr and srcPtr cover at least lim F64 elements and i + 4 <= lim.
+		unsafe {
+			let d0 = simd.F64x2.Load(dstPtr + i)
+			let s0 = simd.F64x2.Load(srcPtr + i)
+			s0.Fma(gainVec, d0).Store(dstPtr + i)
+			let d1 = simd.F64x2.Load(dstPtr + i + 2)
+			let s1 = simd.F64x2.Load(srcPtr + i + 2)
+			s1.Fma(gainVec, d1).Store(dstPtr + i + 2)
+		}
+		i += 4
+	}
+	for i + 2 <= lim {
+		// SAFETY: caller guarantees dstPtr and srcPtr cover at least lim F64 elements and i + 2 <= lim.
+		unsafe {
+			let d = simd.F64x2.Load(dstPtr + i)
+			let s = simd.F64x2.Load(srcPtr + i)
+			s.Fma(gainVec, d).Store(dstPtr + i)
+		}
+		i += 2
+	}
+	for i < lim {
+		// SAFETY: caller guarantees i < lim and both pointers cover lim F64 elements.
+		unsafe {
+			*(dstPtr + i) = *(dstPtr + i) + *(srcPtr + i) * gain
+		}
+		i += 1
+	}
+}
+
+@NoGC
+unsafe fun ApplyGainF64Kernel(dstPtr: *F64, srcPtr: *F64, n: I64, gain: F64) {
+	let gainVec = simd.F64x2.Splat(gain)
+	var i: I64 = 0
+	for i + 4 <= n {
+		// SAFETY: caller guarantees dstPtr and srcPtr cover at least n F64 elements and i + 4 <= n.
+		unsafe {
+			simd.F64x2.Load(srcPtr + i).Mul(gainVec).Store(dstPtr + i)
+			simd.F64x2.Load(srcPtr + i + 2).Mul(gainVec).Store(dstPtr + i + 2)
+		}
+		i += 4
+	}
+	for i + 2 <= n {
+		// SAFETY: caller guarantees dstPtr and srcPtr cover at least n F64 elements and i + 2 <= n.
+		unsafe {
+			simd.F64x2.Load(srcPtr + i).Mul(gainVec).Store(dstPtr + i)
+		}
+		i += 2
+	}
+	for i < n {
+		// SAFETY: caller guarantees i < n and both pointers cover n F64 elements.
+		unsafe {
+			*(dstPtr + i) = *(srcPtr + i) * gain
+		}
+		i += 1
+	}
+}
+
 /// Mixes `src` into `dst` in place with linear gain `gainSrc`.
 /// Both buffers must share sample rate and channel count; trailing samples of the longer buffer are left unchanged.
 pub fun MixInto(dst: AudioBuffer, src: AudioBuffer, gainSrc: F64) -> AudioBuffer ! AudioError {
@@ -297,10 +363,14 @@ pub fun MixInto(dst: AudioBuffer, src: AudioBuffer, gainSrc: F64) -> AudioBuffer
 	let n = dst.samples.Len()
 	let m = src.samples.Len()
 	let lim = if n < m { n } else { m }
-	var i: I64 = 0
-	for i < lim {
-		dst.samples[i] = dst.samples[i] + src.samples[i] * gainSrc
-		i += 1
+	if lim > 0 {
+		fixed (dst.samples, src.samples) {
+			// SAFETY: dst.samples and src.samples are pinned by `fixed`; lim = min(n, m) guarantees
+			// both buffers have at least `lim` initialized F64 elements.
+			unsafe {
+				MixIntoF64Kernel(dst.samples.AsPtr(), src.samples.AsPtr(), lim, gainSrc)
+			}
+		}
 	}
 	.Ok(dst)
 }
@@ -353,6 +423,7 @@ pub fun Normalize(buf: AudioBuffer, targetPeak: F64) -> AudioBuffer {
 // Internal byte / endianness helpers shared across codecs
 // ----------------------------------------------------------------------------
 
+@NoGC
 fun ClampSample(x: F64) -> F64 {
 	math.Clamp(x, -1.0, 1.0)
 }
