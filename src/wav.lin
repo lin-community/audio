@@ -357,6 +357,7 @@ fun ValidateEncodeWav(buf: AudioBuffer) -> Unit ! AudioError {
 	.Ok(.())
 }
 
+// SAFETY: caller must ensure dst has at least 4 writable bytes.
 @NoGC
 unsafe fun StoreLe32(dst: *U8, v: U32) {
 	// SAFETY: caller guarantees dst has at least 4 writable bytes.
@@ -368,6 +369,7 @@ unsafe fun StoreLe32(dst: *U8, v: U32) {
 	}
 }
 
+// SAFETY: caller must ensure dst has at least 44 writable bytes for the RIFF WAVE header.
 @NoGC
 unsafe fun WriteWavHeaderPtr(dst: *U8, formatTag: I64, channels: I64, sampleRate: I64, bitsPerSample: I64, dataSize: I64) {
 	let blockAlign = channels * (bitsPerSample / 8)
@@ -415,6 +417,7 @@ fun QuantizePcmScaled(s: F64, scale: F64) -> I64 {
 	}
 }
 
+// SAFETY: caller must ensure src covers at least n F64 elements and dst covers at least n * 2 writable bytes.
 @NoGC
 unsafe fun EncodeWav16PcmKernel(dst: *U8, src: *F64, n: I64) {
 	var i: I64 = 0
@@ -438,6 +441,7 @@ unsafe fun EncodeWav16PcmKernel(dst: *U8, src: *F64, n: I64) {
 	}
 }
 
+// SAFETY: caller must ensure src covers at least n F64 elements and dst covers at least n writable bytes.
 @NoGC
 unsafe fun EncodeWav8PcmKernel(dst: *U8, src: *F64, n: I64) {
 	var i: I64 = 0

@@ -289,6 +289,7 @@ pub fun Concat(a: AudioBuffer, b: AudioBuffer) -> AudioBuffer ! AudioError {
 	.Ok(AudioBuffer{ sampleRate: a.sampleRate; channels: a.channels; samples: out })
 }
 
+// SAFETY: caller must ensure dstPtr and srcPtr are valid for at least lim F64 elements.
 @NoGC
 unsafe fun MixIntoF64Kernel(dstPtr: *F64, srcPtr: *F64, lim: I64, gain: F64) {
 	let gainVec = simd.F64x2.Splat(gain)
@@ -323,6 +324,7 @@ unsafe fun MixIntoF64Kernel(dstPtr: *F64, srcPtr: *F64, lim: I64, gain: F64) {
 	}
 }
 
+// SAFETY: caller must ensure dstPtr and srcPtr are valid for at least n F64 elements.
 @NoGC
 unsafe fun ApplyGainF64Kernel(dstPtr: *F64, srcPtr: *F64, n: I64, gain: F64) {
 	let gainVec = simd.F64x2.Splat(gain)

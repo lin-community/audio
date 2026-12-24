@@ -82,6 +82,7 @@ fun GcdI64(a: I64, b: I64) -> I64 {
 	}
 }
 
+// SAFETY: caller must ensure srcPtr and rowPtr are valid for at least taps F64 elements.
 @NoGC
 unsafe fun SincDotMonoInterior(srcPtr: *F64, rowPtr: *F64, taps: I64) -> F64 {
 	var acc0 = simd.F64x2.Zero()
@@ -119,6 +120,7 @@ unsafe fun SincDotMonoInterior(srcPtr: *F64, rowPtr: *F64, taps: I64) -> F64 {
 	sum
 }
 
+// SAFETY: caller must ensure srcPtr covers taps*2 F64 samples, rowPtr covers taps weights, and dstPtr covers 2 F64 outputs.
 @NoGC
 unsafe fun SincDotStereoInterior(srcPtr: *F64, rowPtr: *F64, taps: I64, dstPtr: *F64, invW: F64) {
 	var acc0 = simd.F64x2.Zero()
@@ -157,6 +159,7 @@ unsafe fun SincDotStereoInterior(srcPtr: *F64, rowPtr: *F64, taps: I64, dstPtr: 
 	}
 }
 
+// SAFETY: caller must ensure all pointers cover their respective source, kernel, output, and accumulator buffers for dstFrames.
 @NoGC
 unsafe fun ResampleSincTableKernel(srcPtr: *F64, kernelPtr: *F64, invSumsPtr: *F64, outPtr: *F64, accPtr: *F64, lastFrame: I64, ch: I64, hw: I64, taps: I64, wholeStep: I64, remStep: I64, denRate: I64, dstFrames: I64) {
 	var centerFloor: I64 = 0

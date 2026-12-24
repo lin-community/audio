@@ -200,6 +200,7 @@ fun FftSineTable(n: I64, cosTable: List[F64]) -> List[F64] {
 	table
 }
 
+// SAFETY: caller must ensure dstPtr and srcPtr are valid for at least n Complex elements.
 @NoGC
 unsafe fun FftCopyAndBitReverse(dstPtr: *Complex, srcPtr: *Complex, n: I64) {
 	var i: I64 = 0
@@ -231,6 +232,7 @@ unsafe fun FftCopyAndBitReverse(dstPtr: *Complex, srcPtr: *Complex, n: I64) {
 	}
 }
 
+// SAFETY: caller must ensure ptr covers n Complex elements and cosPtr/sinPtr cover tableSize/2 F64 elements.
 @NoGC
 unsafe fun FftButterflies(ptr: *Complex, cosPtr: *F64, sinPtr: *F64, n: I64, tableSize: I64, sign: F64) {
 	var size: I64 = 2
@@ -265,6 +267,7 @@ unsafe fun FftButterflies(ptr: *Complex, cosPtr: *F64, sinPtr: *F64, n: I64, tab
 	}
 }
 
+// SAFETY: caller must ensure ptr is valid for at least n Complex elements.
 @NoGC
 unsafe fun FftScale(ptr: *Complex, n: I64, invN: F64) {
 	var k: I64 = 0
