@@ -14,176 +14,145 @@ fun FoldSignedToRice(v: I64) -> U64 {
 	}
 }
 
+fun FillSubframeResiduals(samples: List[I64], order: I64, folded: List[U64]) -> U64 {
+	let n = samples.Len()
+	folded.Clear()
+	var maxFolded: U64 = 0 as U64
+	fixed (samples, folded) {
+		// SAFETY: `samples` has length `n`, `folded` has capacity >= `n - order`,
+		// and `order` is in `0..=4` with `order <= n`.
+		unsafe {
+			let sp = samples.AsPtr()
+			let fp = folded.AsPtr()
+			let count = n - order
+			var i = order
+			var wi: I64 = 0
+			if order == 0 {
+				for i < n {
+					let u = FoldSignedToRice(*(sp + i))
+					*(fp + wi) = u
+					if u > maxFolded {
+						maxFolded = u
+					}
+					i += 1
+					wi += 1
+				}
+			} else if order == 1 {
+				for i < n {
+					let u = FoldSignedToRice(*(sp + i) - *(sp + i - 1))
+					*(fp + wi) = u
+					if u > maxFolded {
+						maxFolded = u
+					}
+					i += 1
+					wi += 1
+				}
+			} else if order == 2 {
+				for i < n {
+					let pred = 2 * *(sp + i - 1) - *(sp + i - 2)
+					let u = FoldSignedToRice(*(sp + i) - pred)
+					*(fp + wi) = u
+					if u > maxFolded {
+						maxFolded = u
+					}
+					i += 1
+					wi += 1
+				}
+			} else if order == 3 {
+				for i < n {
+					let pred = 3 * *(sp + i - 1) - 3 * *(sp + i - 2) + *(sp + i - 3)
+					let u = FoldSignedToRice(*(sp + i) - pred)
+					*(fp + wi) = u
+					if u > maxFolded {
+						maxFolded = u
+					}
+					i += 1
+					wi += 1
+				}
+			} else {
+				for i < n {
+					let pred = 4 * *(sp + i - 1) - 6 * *(sp + i - 2) + 4 * *(sp + i - 3) - *(sp + i - 4)
+					let u = FoldSignedToRice(*(sp + i) - pred)
+					*(fp + wi) = u
+					if u > maxFolded {
+						maxFolded = u
+					}
+					i += 1
+					wi += 1
+				}
+			}
+			folded.SetLen(count)
+		}
+	}
+	maxFolded
+}
+
 fun EstimateBestRiceParam(folded: List[U64], start: I64, count: I64, maxParam: I64) -> struct(I64, I64) {
 	if count == 0 {
 		return .(0, 0)
 	}
 	var sum: U64 = 0 as U64
 	var maxVal: U64 = 0 as U64
-	var i = start
 	let end = start + count
-	for i < end {
-		let u = folded[i]
-		sum = sum + u
-		if u > maxVal {
-			maxVal = u
-		}
-		i += 1
-	}
-
-	// Start near floor(log2(mean))
-	let mean = sum / count as U64
-	var guess: I64 = 0
-	var tmp = mean
-	for tmp > 0 as U64 && guess < maxParam {
-		tmp = tmp >> (1 as U64)
-		guess += 1
-	}
-
-	// Check a tight window around guess, plus minimum k that keeps max quotient bounded
-	var minSafeK: I64 = 0
-	for minSafeK < maxParam && (maxVal >> (minSafeK as U64)) > 256 as U64 {
-		minSafeK += 1
-	}
-	var lo = guess - 2
-	if lo < minSafeK {
-		lo = minSafeK
-	}
-	var hi = guess + 2
-	if hi < lo {
-		hi = lo
-	}
-	if hi > maxParam {
-		hi = maxParam
-	}
-
-	var bestK = lo
+	var bestK: I64 = 0
 	var bestBits: I64 = 0x7FFFFFFFFFFFFFFF
-	var k = lo
-	for k <= hi {
-		var bits: I64 = count * (1 + k)
-		var j = start
-		for j < end {
-			bits += (folded[j] >> (k as U64)) as I64
-			j += 1
+	fixed (folded) {
+		// SAFETY: caller guarantees `0 <= start` and `start + count <= folded.Len()`.
+		unsafe {
+			let fp = folded.AsPtr()
+			var i = start
+			for i < end {
+				let u = *(fp + i)
+				sum = sum + u
+				if u > maxVal {
+					maxVal = u
+				}
+				i += 1
+			}
+			// Start near floor(log2(mean))
+			let mean = sum / count as U64
+			var guess: I64 = 0
+			var tmp = mean
+			for tmp > 0 as U64 && guess < maxParam {
+				tmp = tmp >> (1 as U64)
+				guess += 1
+			}
+
+			// Check a tight window around guess, plus minimum k that keeps max quotient bounded
+			var minSafeK: I64 = 0
+			for minSafeK < maxParam && (maxVal >> (minSafeK as U64)) > 256 as U64 {
+				minSafeK += 1
+			}
+			var lo = guess - 2
+			if lo < minSafeK {
+				lo = minSafeK
+			}
+			var hi = guess + 2
+			if hi < lo {
+				hi = lo
+			}
+			if hi > maxParam {
+				hi = maxParam
+			}
+
+			bestK = lo
+			var k = lo
+			for k <= hi {
+				var bits: I64 = count * (1 + k)
+				var j = start
+				for j < end {
+					bits += (*(fp + j) >> (k as U64)) as I64
+					j += 1
+				}
+				if bits < bestBits {
+					bestBits = bits
+					bestK = k
+				}
+				k += 1
+			}
 		}
-		if bits < bestBits {
-			bestBits = bits
-			bestK = k
-		}
-		k += 1
 	}
 	.(bestK, bestBits)
-}
-
-fun EncodeSubframeFixed(samples: List[I64], subBps: I64, order: I64) -> struct(List[U8], I64, I64) {
-	let n = samples.Len()
-	let folded: List[U64] = []
-	var i = order
-	for i < n {
-		var pred: I64 = 0
-		if order == 1 {
-			pred = samples[i - 1]
-		} else if order == 2 {
-			pred = 2 * samples[i - 1] - samples[i - 2]
-		} else if order == 3 {
-			pred = 3 * samples[i - 1] - 3 * samples[i - 2] + samples[i - 3]
-		} else if order == 4 {
-			pred = 4 * samples[i - 1] - 6 * samples[i - 2] + 4 * samples[i - 3] - samples[i - 4]
-		}
-		folded.Push(FoldSignedToRice(samples[i] - pred))
-		i += 1
-	}
-
-	// Determine whether RICE (4-bit param, max 14) or RICE2 (5-bit param, max 30) is safer
-	var maxFolded: U64 = 0 as U64
-	var fi: I64 = 0
-	for fi < folded.Len() {
-		if folded[fi] > maxFolded {
-			maxFolded = folded[fi]
-		}
-		fi += 1
-	}
-	let useRice2 = (maxFolded >> (14 as U64)) > 256 as U64
-	let codingMethod = if useRice2 { 1 } else { 0 }
-	let paramBits = if useRice2 { 5 } else { 4 }
-	let maxParam = if useRice2 { 30 } else { 14 }
-
-	// Choose best partition order 0..4
-	var bestPo: I64 = 0
-	var bestTotalBits: I64 = 0x7FFFFFFFFFFFFFFF
-	var bestParams: List[I64] = []
-
-	var po: I64 = 0
-	for po <= 4 {
-		let numParts = 1 << po
-		if n % numParts == 0 {
-			let baseLen = n / numParts
-			if baseLen >= order {
-				var totalBits: I64 = 8 + order * subBps + 6
-				let params: List[I64] = []
-				var offset: I64 = 0
-				var p: I64 = 0
-				for p < numParts {
-					let cnt = if p == 0 { baseLen - order } else { baseLen }
-					let est = EstimateBestRiceParam(folded, offset, cnt, maxParam)
-					params.Push(est.0)
-					totalBits += paramBits + est.1
-					offset += cnt
-					p += 1
-				}
-				if totalBits < bestTotalBits {
-					bestTotalBits = totalBits
-					bestPo = po
-					bestParams = params
-				}
-			}
-		}
-		po += 1
-	}
-
-	// Emit subframe bits into a local BitWriter
-	var bw = NewFlacBitWriter()
-	// Subframe header: 0 (1 bit), type = 8 + order (6 bits), wasted = 0 (1 bit)
-	bw.WriteBits(((8 + order) << 1) as U64, 8)
-	var w: I64 = 0
-	for w < order {
-		bw.WriteSignedBits(samples[w], subBps)
-		w += 1
-	}
-	bw.WriteBits(codingMethod as U64, 2)
-	bw.WriteBits(bestPo as U64, 4)
-
-	let numParts = 1 << bestPo
-	let baseLen = n / numParts
-	var offset: I64 = 0
-	var p: I64 = 0
-	for p < numParts {
-		let cnt = if p == 0 { baseLen - order } else { baseLen }
-		let k = bestParams[p]
-		bw.WriteBits(k as U64, paramBits)
-		let mask = ((1 as U64) << (k as U64)) - 1 as U64
-		var j: I64 = 0
-		for j < cnt {
-			let u = folded[offset + j]
-			let q = (u >> (k as U64)) as I64
-			let r = u & mask
-			bw.WriteUnary(q)
-			if k > 0 {
-				bw.WriteBits(r, k)
-			}
-			j += 1
-		}
-		offset += cnt
-		p += 1
-	}
-
-	let totalBits = bw.TotalBits()
-	let remBits = bw.bitCount
-	if bw.bitCount > 0 {
-		bw.out.Push((bw.curByte << (8 - bw.bitCount)) as U8)
-	}
-	.(bw.out, totalBits, remBits)
 }
 
 fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64) {
@@ -206,37 +175,100 @@ fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64
 		return
 	}
 
-	// 2. Compare FIXED orders 0..4 vs VERBATIM
+	// 2. Score FIXED orders 0..4 without allocating per-candidate bitstreams;
+	// only materialize and emit the winning subframe directly into `bw`.
 	let verbatimBits = 8 + n * subBps
 	var bestBits = verbatimBits
 	var bestIsFixed = false
-	var bestFixedBytes: List[U8] = []
-	var bestFixedTotalBits: I64 = 0
+	var bestOrder: I64 = 0
+	var bestPo: I64 = 0
+	var bestCodingMethod: I64 = 0
+	var bestParamBits: I64 = 4
+	let bestParams: List[I64] = List[I64].WithCapacity(16)
+	let candParams: List[I64] = List[I64].WithCapacity(16)
+	let folded: List[U64] = List[U64].WithCapacity(n)
 
 	let maxOrder = if n < 4 { n } else { 4 }
 	var order: I64 = 0
 	for order <= maxOrder {
-		let cand = EncodeSubframeFixed(samples, subBps, order)
-		if cand.1 < bestBits {
-			bestBits = cand.1
-			bestIsFixed = true
-			bestFixedBytes = cand.0
-			bestFixedTotalBits = cand.1
+		let maxFolded = FillSubframeResiduals(samples, order, folded)
+		let useRice2 = (maxFolded >> (14 as U64)) > 256 as U64
+		let codingMethod = if useRice2 { 1 } else { 0 }
+		let paramBits = if useRice2 { 5 } else { 4 }
+		let maxParam = if useRice2 { 30 } else { 14 }
+
+		var po: I64 = 0
+		for po <= 4 {
+			let numParts = 1 << po
+			if n % numParts == 0 {
+				let baseLen = n / numParts
+				if baseLen >= order {
+					var totalBits: I64 = 8 + order * subBps + 6
+					candParams.Clear()
+					var offset: I64 = 0
+					var p: I64 = 0
+					for p < numParts {
+						let cnt = if p == 0 { baseLen - order } else { baseLen }
+						let est = EstimateBestRiceParam(folded, offset, cnt, maxParam)
+						candParams.Push(est.0)
+						totalBits += paramBits + est.1
+						offset += cnt
+						p += 1
+					}
+					if totalBits < bestBits {
+						bestBits = totalBits
+						bestIsFixed = true
+						bestOrder = order
+						bestPo = po
+						bestCodingMethod = codingMethod
+						bestParamBits = paramBits
+						bestParams.Clear()
+						var pi: I64 = 0
+						for pi < candParams.Len() {
+							bestParams.Push(candParams[pi])
+							pi += 1
+						}
+					}
+				}
+			}
+			po += 1
 		}
 		order += 1
 	}
 
 	if bestIsFixed {
-		let fullBytes = bestFixedTotalBits / 8
-		let tailBits = bestFixedTotalBits % 8
-		var bi: I64 = 0
-		for bi < fullBytes {
-			bw.WriteByte(bestFixedBytes[bi])
-			bi += 1
+		_ = FillSubframeResiduals(samples, bestOrder, folded)
+		bw.WriteBits(((8 + bestOrder) << 1) as U64, 8)
+		var w: I64 = 0
+		for w < bestOrder {
+			bw.WriteSignedBits(samples[w], subBps)
+			w += 1
 		}
-		if tailBits > 0 {
-			let lastByte = (bestFixedBytes[fullBytes] as U64) >> ((8 - tailBits) as U64)
-			bw.WriteBits(lastByte, tailBits)
+		bw.WriteBits(bestCodingMethod as U64, 2)
+		bw.WriteBits(bestPo as U64, 4)
+
+		let numParts = 1 << bestPo
+		let baseLen = n / numParts
+		var offset: I64 = 0
+		var p: I64 = 0
+		for p < numParts {
+			let cnt = if p == 0 { baseLen - bestOrder } else { baseLen }
+			let k = bestParams[p]
+			bw.WriteBits(k as U64, bestParamBits)
+			let mask = ((1 as U64) << (k as U64)) - 1 as U64
+			var j: I64 = 0
+			for j < cnt {
+				let u = folded[offset + j]
+				let q = (u >> (k as U64)) as I64
+				let r = u & mask
+				bw.WriteUnary(q)
+				if k > 0 {
+					bw.WriteBits(r, k)
+				}
+				j += 1
+			}
+			offset += cnt
+			p += 1
 		}
 	} else {
 		// VERBATIM: header 0 | 000001 | 0 => 0x02
@@ -411,7 +443,7 @@ fun EncodeFlacFrame(chData: List[List[I64]], sampleRate: I64, bps: I64, frameInd
 		// Left / Side
 		let left = chData[0]
 		let right = chData[1]
-		let side: List[I64] = []
+		let side: List[I64] = List[I64].WithCapacity(blockSize)
 		var i: I64 = 0
 		for i < blockSize {
 			side.Push(left[i] - right[i])
@@ -423,7 +455,7 @@ fun EncodeFlacFrame(chData: List[List[I64]], sampleRate: I64, bps: I64, frameInd
 		// Side / Right
 		let left = chData[0]
 		let right = chData[1]
-		let side: List[I64] = []
+		let side: List[I64] = List[I64].WithCapacity(blockSize)
 		var i: I64 = 0
 		for i < blockSize {
 			side.Push(left[i] - right[i])
@@ -435,8 +467,8 @@ fun EncodeFlacFrame(chData: List[List[I64]], sampleRate: I64, bps: I64, frameInd
 		// Mid / Side
 		let left = chData[0]
 		let right = chData[1]
-		let mid: List[I64] = []
-		let side: List[I64] = []
+		let mid: List[I64] = List[I64].WithCapacity(blockSize)
+		let side: List[I64] = List[I64].WithCapacity(blockSize)
 		var i: I64 = 0
 		for i < blockSize {
 			mid.Push((left[i] + right[i]) >> 1)
@@ -485,7 +517,7 @@ pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List
 	let minSample = -(1 << (bps - 1))
 	let maxSample = (1 << (bps - 1)) - 1
 
-	let pcm: List[I64] = []
+	let pcm: List[I64] = List[I64].WithCapacity(buf.samples.Len())
 	var i: I64 = 0
 	for i < buf.samples.Len() {
 		let clamped = ClampSample(buf.samples[i])
@@ -498,7 +530,7 @@ pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List
 	let nominalBlockSize = opts.blockSize
 
 	// Build output: "fLaC" + STREAMINFO (34 bytes, isLast = 1)
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(42 + buf.samples.Len() * (bps / 8))
 	PushAscii4(out, 0x66 as U8, 0x4C as U8, 0x61 as U8, 0x43 as U8)
 	// Metadata header: isLast=1 (0x80) | type=0 (STREAMINFO), length = 34
 	out.Push(0x80 as U8)
@@ -543,10 +575,10 @@ pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List
 			nominalBlockSize
 		}
 
-		let chData: List[List[I64]] = []
+		let chData: List[List[I64]] = List[List[I64]].WithCapacity(buf.channels)
 		var c: I64 = 0
 		for c < buf.channels {
-			let chBuf: List[I64] = []
+			let chBuf: List[I64] = List[I64].WithCapacity(bs)
 			var f: I64 = 0
 			for f < bs {
 				chBuf.Push(pcm[(framePos + f) * buf.channels + c])
@@ -589,11 +621,7 @@ pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List
 			maxFrameSize = flen
 		}
 
-		var bi: I64 = 0
-		for bi < flen {
-			out.Push(frameBytes[bi])
-			bi += 1
-		}
+		out.AppendSlice(frameBytes.AsSlice())
 
 		framePos += bs
 		frameIdx += 1

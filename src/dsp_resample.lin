@@ -378,6 +378,14 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 		return .Ok(AudioBuffer{ sampleRate: targetSampleRate; channels: ch; samples: out })
 	}
 
+	// Direct per-tap fallback using angle-addition recurrence so each output frame
+	// computes only 2 sin/cos pairs instead of 2*taps (accurate to ~1e-13).
+	let piOverHw = math.PI / hwF
+	let piCutoff = math.PI * cutoff
+	let winStepCos = math.Cos(piOverHw)
+	let winStepSin = math.Sin(piOverHw)
+	let sincStepCos = math.Cos(piCutoff)
+	let sincStepSin = math.Sin(piCutoff)
 	var center: F64 = 0.0
 	var df: I64 = 0
 	for df < dstFrames {
@@ -392,12 +400,26 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 		}
 		var weightSum = 0.0
 
+		// As k increments by 1, d = center - k decrements by 1.
+		let d0 = center - startIdx as F64
+		let wa0 = piOverHw * d0
+		let sa0 = piCutoff * d0
+		var winCos = math.Cos(wa0)
+		var winSin = math.Sin(wa0)
+		var sincCos = math.Cos(sa0)
+		var sincSin = math.Sin(sa0)
+		var d = d0
+
 		var k = startIdx
 		for k <= endIdx {
-			let d = center - k as F64
 			if math.Abs(d) <= hwF {
-				let win = 0.5 * (1.0 + math.Cos(math.PI * d / hwF))
-				let w = cutoff * Sinc(d * cutoff) * win
+				let win = 0.5 * (1.0 + winCos)
+				let sincTerm = if math.Abs(d * cutoff) < 1e-12 {
+					cutoff
+				} else {
+					sincSin / (math.PI * d)
+				}
+				let w = sincTerm * win
 				weightSum += w
 				let clampedK = if k < 0 {
 					0
@@ -413,6 +435,16 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 					ci += 1
 				}
 			}
+			// Advance angle by -step: cos(a - s) = cos*cosS + sin*sinS, sin(a - s) = sin*cosS - cos*sinS
+			let nextWinCos = winCos * winStepCos + winSin * winStepSin
+			let nextWinSin = winSin * winStepCos - winCos * winStepSin
+			winCos = nextWinCos
+			winSin = nextWinSin
+			let nextSincCos = sincCos * sincStepCos + sincSin * sincStepSin
+			let nextSincSin = sincSin * sincStepCos - sincCos * sincStepSin
+			sincCos = nextSincCos
+			sincSin = nextSincSin
+			d -= 1.0
 			k += 1
 		}
 
