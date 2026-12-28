@@ -8,14 +8,16 @@ import core.math
 
 fun FoldSignedToRice(v: I64) -> U64 {
 	if v >= 0 {
-		v as U64 << 1 as U64
+		(v as U64) << (1 as U64)
 	} else {
-		(-v as U64 << 1 as U64) - 1 as U64
+		((-v as U64) << (1 as U64)) - 1 as U64
 	}
 }
 
 fun EstimateBestRiceParam(folded: List[U64], start: I64, count: I64, maxParam: I64) -> struct(I64, I64) {
-	if count == 0 { return .(0, 0) }
+	if count == 0 {
+		return .(0, 0)
+	}
 	var sum: U64 = 0 as U64
 	var maxVal: U64 = 0 as U64
 	var i = start
@@ -34,13 +36,13 @@ fun EstimateBestRiceParam(folded: List[U64], start: I64, count: I64, maxParam: I
 	var guess: I64 = 0
 	var tmp = mean
 	for tmp > 0 as U64 && guess < maxParam {
-		tmp = tmp >> 1 as U64
+		tmp = tmp >> (1 as U64)
 		guess += 1
 	}
 
 	// Check a tight window around guess, plus minimum k that keeps max quotient bounded
 	var minSafeK: I64 = 0
-	for minSafeK < maxParam && maxVal >> minSafeK as U64 > 256 as U64 {
+	for minSafeK < maxParam && (maxVal >> (minSafeK as U64)) > 256 as U64 {
 		minSafeK += 1
 	}
 	var lo = guess - 2
@@ -62,7 +64,7 @@ fun EstimateBestRiceParam(folded: List[U64], start: I64, count: I64, maxParam: I
 		var bits: I64 = count * (1 + k)
 		var j = start
 		for j < end {
-			bits += (folded[j] >> k as U64) as I64
+			bits += (folded[j] >> (k as U64)) as I64
 			j += 1
 		}
 		if bits < bestBits {
@@ -102,7 +104,7 @@ fun EncodeSubframeFixed(samples: List[I64], subBps: I64, order: I64) -> struct(L
 		}
 		fi += 1
 	}
-	let useRice2 = maxFolded >> 14 as U64 > 256 as U64
+	let useRice2 = (maxFolded >> (14 as U64)) > 256 as U64
 	let codingMethod = if useRice2 { 1 } else { 0 }
 	let paramBits = if useRice2 { 5 } else { 4 }
 	let maxParam = if useRice2 { 30 } else { 14 }
@@ -143,7 +145,7 @@ fun EncodeSubframeFixed(samples: List[I64], subBps: I64, order: I64) -> struct(L
 	// Emit subframe bits into a local BitWriter
 	var bw = NewFlacBitWriter()
 	// Subframe header: 0 (1 bit), type = 8 + order (6 bits), wasted = 0 (1 bit)
-	bw.WriteBits((8 + order << 1) as U64, 8)
+	bw.WriteBits(((8 + order) << 1) as U64, 8)
 	var w: I64 = 0
 	for w < order {
 		bw.WriteSignedBits(samples[w], subBps)
@@ -160,11 +162,11 @@ fun EncodeSubframeFixed(samples: List[I64], subBps: I64, order: I64) -> struct(L
 		let cnt = if p == 0 { baseLen - order } else { baseLen }
 		let k = bestParams[p]
 		bw.WriteBits(k as U64, paramBits)
-		let mask = (1 as U64 << k as U64) - 1 as U64
+		let mask = ((1 as U64) << (k as U64)) - 1 as U64
 		var j: I64 = 0
 		for j < cnt {
 			let u = folded[offset + j]
-			let q = (u >> k as U64) as I64
+			let q = (u >> (k as U64)) as I64
 			let r = u & mask
 			bw.WriteUnary(q)
 			if k > 0 {
@@ -179,7 +181,7 @@ fun EncodeSubframeFixed(samples: List[I64], subBps: I64, order: I64) -> struct(L
 	let totalBits = bw.TotalBits()
 	let remBits = bw.bitCount
 	if bw.bitCount > 0 {
-		bw.out.Push((bw.curByte << 8 - bw.bitCount) as U8)
+		bw.out.Push((bw.curByte << (8 - bw.bitCount)) as U8)
 	}
 	.(bw.out, totalBits, remBits)
 }
@@ -233,7 +235,7 @@ fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64
 			bi += 1
 		}
 		if tailBits > 0 {
-			let lastByte = bestFixedBytes[fullBytes] as U64 >> (8 - tailBits) as U64
+			let lastByte = (bestFixedBytes[fullBytes] as U64) >> ((8 - tailBits) as U64)
 			bw.WriteBits(lastByte, tailBits)
 		}
 	} else {
@@ -248,48 +250,116 @@ fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64
 }
 
 fun BlockSizeCode(bs: I64) -> I64 {
-	if bs == 192 { return 1 }
-	if bs == 576 { return 2 }
-	if bs == 1152 { return 3 }
-	if bs == 2304 { return 4 }
-	if bs == 4608 { return 5 }
-	if bs == 256 { return 8 }
-	if bs == 512 { return 9 }
-	if bs == 1024 { return 10 }
-	if bs == 2048 { return 11 }
-	if bs == 4096 { return 12 }
-	if bs == 8192 { return 13 }
-	if bs == 16384 { return 14 }
-	if bs == 32768 { return 15 }
-	if bs <= 256 { return 6 }
+	if bs == 192 {
+		return 1
+	}
+	if bs == 576 {
+		return 2
+	}
+	if bs == 1152 {
+		return 3
+	}
+	if bs == 2304 {
+		return 4
+	}
+	if bs == 4608 {
+		return 5
+	}
+	if bs == 256 {
+		return 8
+	}
+	if bs == 512 {
+		return 9
+	}
+	if bs == 1024 {
+		return 10
+	}
+	if bs == 2048 {
+		return 11
+	}
+	if bs == 4096 {
+		return 12
+	}
+	if bs == 8192 {
+		return 13
+	}
+	if bs == 16384 {
+		return 14
+	}
+	if bs == 32768 {
+		return 15
+	}
+	if bs <= 256 {
+		return 6
+	}
 	7
 }
 
 fun SampleRateCode(sr: I64) -> I64 {
-	if sr == 88200 { return 1 }
-	if sr == 176400 { return 2 }
-	if sr == 192000 { return 3 }
-	if sr == 8000 { return 4 }
-	if sr == 16000 { return 5 }
-	if sr == 22050 { return 6 }
-	if sr == 24000 { return 7 }
-	if sr == 32000 { return 8 }
-	if sr == 44100 { return 9 }
-	if sr == 48000 { return 10 }
-	if sr == 96000 { return 11 }
-	if sr % 1000 == 0 && sr / 1000 <= 255 { return 12 }
-	if sr <= 65535 { return 13 }
-	if sr % 10 == 0 && sr / 10 <= 65535 { return 14 }
+	if sr == 88200 {
+		return 1
+	}
+	if sr == 176400 {
+		return 2
+	}
+	if sr == 192000 {
+		return 3
+	}
+	if sr == 8000 {
+		return 4
+	}
+	if sr == 16000 {
+		return 5
+	}
+	if sr == 22050 {
+		return 6
+	}
+	if sr == 24000 {
+		return 7
+	}
+	if sr == 32000 {
+		return 8
+	}
+	if sr == 44100 {
+		return 9
+	}
+	if sr == 48000 {
+		return 10
+	}
+	if sr == 96000 {
+		return 11
+	}
+	if sr % 1000 == 0 && sr / 1000 <= 255 {
+		return 12
+	}
+	if sr <= 65535 {
+		return 13
+	}
+	if sr % 10 == 0 && sr / 10 <= 65535 {
+		return 14
+	}
 	0
 }
 
 fun SampleSizeCode(bps: I64) -> I64 {
-	if bps == 8 { return 1 }
-	if bps == 12 { return 2 }
-	if bps == 16 { return 4 }
-	if bps == 20 { return 5 }
-	if bps == 24 { return 6 }
-	if bps == 32 { return 7 }
+	if bps == 8 {
+		return 1
+	}
+	if bps == 12 {
+		return 2
+	}
+	if bps == 16 {
+		return 4
+	}
+	if bps == 20 {
+		return 5
+	}
+	if bps == 24 {
+		return 6
+	}
+	if bps == 32 {
+		return 7
+	}
 	0
 }
 
@@ -317,18 +387,18 @@ fun EncodeFlacFrame(chData: List[List[I64]], sampleRate: I64, bps: I64, frameInd
 		bw.WriteByte((blockSize - 1) as U8)
 	} else if bsCode == 7 {
 		let v = blockSize - 1
-		bw.WriteByte((v >> 8 & 0xFF) as U8)
+		bw.WriteByte(((v >> 8) & 0xFF) as U8)
 		bw.WriteByte((v & 0xFF) as U8)
 	}
 
 	if srCode == 12 {
 		bw.WriteByte((sampleRate / 1000) as U8)
 	} else if srCode == 13 {
-		bw.WriteByte((sampleRate >> 8 & 0xFF) as U8)
+		bw.WriteByte(((sampleRate >> 8) & 0xFF) as U8)
 		bw.WriteByte((sampleRate & 0xFF) as U8)
 	} else if srCode == 14 {
 		let v = sampleRate / 10
-		bw.WriteByte((v >> 8 & 0xFF) as U8)
+		bw.WriteByte(((v >> 8) & 0xFF) as U8)
 		bw.WriteByte((v & 0xFF) as U8)
 	}
 
@@ -369,7 +439,7 @@ fun EncodeFlacFrame(chData: List[List[I64]], sampleRate: I64, bps: I64, frameInd
 		let side: List[I64] = []
 		var i: I64 = 0
 		for i < blockSize {
-			mid.Push(left[i] + right[i] >> 1)
+			mid.Push((left[i] + right[i]) >> 1)
 			side.Push(left[i] - right[i])
 			i += 1
 		}
@@ -386,7 +456,7 @@ fun EncodeFlacFrame(chData: List[List[I64]], sampleRate: I64, bps: I64, frameInd
 	// Zero-pad to byte boundary & append CRC-16 footer
 	bw.AlignToByte()
 	let crc16 = FlacCrc16(bw.out, 0, bw.out.Len()) as I64
-	bw.WriteByte((crc16 >> 8 & 0xFF) as U8)
+	bw.WriteByte(((crc16 >> 8) & 0xFF) as U8)
 	bw.WriteByte((crc16 & 0xFF) as U8)
 	bw.out
 }
@@ -412,8 +482,8 @@ pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List
 
 	let totalFrames = buf.FrameCount()
 	let halfScale = Pow2F64(bps - 1)
-	let minSample = -(1 << bps - 1)
-	let maxSample = (1 << bps - 1) - 1
+	let minSample = -(1 << (bps - 1))
+	let maxSample = (1 << (bps - 1)) - 1
 
 	let pcm: List[I64] = []
 	var i: I64 = 0
@@ -445,13 +515,13 @@ pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List
 	let sr = buf.sampleRate
 	let chM1 = buf.channels - 1
 	let bpsM1 = bps - 1
-	out.Push((sr >> 12 & 0xFF) as U8)
-	out.Push((sr >> 4 & 0xFF) as U8)
-	out.Push(((sr & 0xF) << 4 | chM1 << 1 | bpsM1 >> 4 & 0x1) as U8)
-	out.Push(((bpsM1 & 0xF) << 4 | totalFrames >> 32 & 0xF) as U8)
-	out.Push((totalFrames >> 24 & 0xFF) as U8)
-	out.Push((totalFrames >> 16 & 0xFF) as U8)
-	out.Push((totalFrames >> 8 & 0xFF) as U8)
+	out.Push(((sr >> 12) & 0xFF) as U8)
+	out.Push(((sr >> 4) & 0xFF) as U8)
+	out.Push((((sr & 0xF) << 4) | (chM1 << 1) | ((bpsM1 >> 4) & 0x1)) as U8)
+	out.Push((((bpsM1 & 0xF) << 4) | ((totalFrames >> 32) & 0xF)) as U8)
+	out.Push(((totalFrames >> 24) & 0xFF) as U8)
+	out.Push(((totalFrames >> 16) & 0xFF) as U8)
+	out.Push(((totalFrames >> 8) & 0xFF) as U8)
 	out.Push((totalFrames & 0xFF) as U8)
 
 	var mi: I64 = 0
@@ -467,7 +537,11 @@ pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List
 
 	for framePos < totalFrames {
 		let rem = totalFrames - framePos
-		let bs = if rem < nominalBlockSize { rem } else { nominalBlockSize }
+		let bs = if rem < nominalBlockSize {
+			rem
+		} else {
+			nominalBlockSize
+		}
 
 		let chData: List[List[I64]] = []
 		var c: I64 = 0
@@ -527,11 +601,11 @@ pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List
 
 	// Patch minFrameSize & maxFrameSize in STREAMINFO if frames were emitted
 	if frameIdx > 0 && maxFrameSize <= 0xFFFFFF {
-		out[12] = (minFrameSize >> 16 & 0xFF) as U8
-		out[13] = (minFrameSize >> 8 & 0xFF) as U8
+		out[12] = ((minFrameSize >> 16) & 0xFF) as U8
+		out[13] = ((minFrameSize >> 8) & 0xFF) as U8
 		out[14] = (minFrameSize & 0xFF) as U8
-		out[15] = (maxFrameSize >> 16 & 0xFF) as U8
-		out[16] = (maxFrameSize >> 8 & 0xFF) as U8
+		out[15] = ((maxFrameSize >> 16) & 0xFF) as U8
+		out[16] = ((maxFrameSize >> 8) & 0xFF) as U8
 		out[17] = (maxFrameSize & 0xFF) as U8
 	}
 

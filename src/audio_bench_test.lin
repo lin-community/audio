@@ -29,36 +29,36 @@ fun BenchStereoTone(frames: I64, sampleRate: I64) -> AudioBuffer {
 fun BenchFft4096(b: ^testing.Bench) {
 	let input = BenchComplexInput(4096)
 	b.SetBytes(4096 * 16)
-	b.Iter(() => {
+	b.Iter { =>
 		match Fft(input) {
 			.Ok(spec) => b.Keep(spec.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchResampleLinear48kTo44100(b: ^testing.Bench) {
 	let src = BenchStereoTone(4410, 48000)
 	b.SetBytes(4410 * 16)
-	b.Iter(() => {
+	b.Iter { =>
 		match ResampleLinear(src, 44100) {
 			.Ok(out) => b.Keep(out.FrameCount())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchResampleSinc16kTo8k(b: ^testing.Bench) {
 	let src = Sine(440.0, 16000, 2048, 0.8)
 	b.SetBytes(2048 * 8)
-	b.Iter(() => {
+	b.Iter { =>
 		match ResampleSinc(src, 8000, 8) {
 			.Ok(out) => b.Keep(out.FrameCount())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -66,12 +66,12 @@ fun BenchResampleSinc44100To32000(b: ^testing.Bench) {
 	// Rational-phase lookup table path (denominator 320 <= 1024 phases).
 	let src = BenchStereoTone(4410, 44100)
 	b.SetBytes(4410 * 16)
-	b.Iter(() => {
+	b.Iter { =>
 		match ResampleSinc(src, 32000, 8) {
 			.Ok(out) => b.Keep(out.FrameCount())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -79,24 +79,24 @@ fun BenchResampleSinc44100To32001Fallback(b: ^testing.Bench) {
 	// Direct per-tap fallback path for large reduced denominators (10667 > 1024 phases).
 	let src = BenchStereoTone(4410, 44100)
 	b.SetBytes(4410 * 16)
-	b.Iter(() => {
+	b.Iter { =>
 		match ResampleSinc(src, 32001, 8) {
 			.Ok(out) => b.Keep(out.FrameCount())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchWavEncode16Stereo48k(b: ^testing.Bench) {
 	let src = BenchStereoTone(12000, 48000)
 	b.SetBytes(12000 * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeWav16(src) {
 			.Ok(bytes) => b.Keep(bytes.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -108,24 +108,24 @@ fun BenchWavDecode16Stereo48k(b: ^testing.Bench) {
 		.Err(_) => emptyWav
 	}
 	b.SetBytes(wav.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeWav(wav) {
 			.Ok(out) => b.Keep(out.FrameCount())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchFlacEncodeStereo16(b: ^testing.Bench) {
 	let src = BenchStereoTone(1024, 48000)
 	b.SetBytes(1024 * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeFlacWithOptions(src, FlacEncodeOptions{ bitsPerSample: 16; blockSize: 512; stereoMode: .Auto }) {
 			.Ok(bytes) => b.Keep(bytes.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -137,12 +137,12 @@ fun BenchFlacDecodeStereo16(b: ^testing.Bench) {
 		.Err(_) => emptyFlac
 	}
 	b.SetBytes(flac.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeFlac(flac) {
 			.Ok(out) => b.Keep(out.FrameCount())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -154,7 +154,7 @@ fun BenchOggCrc32_64KiB(b: ^testing.Bench) {
 		i += 1
 	}
 	b.SetBytes(data.Len())
-	b.Iter(() => { b.Keep(OggCrc32(data)) })
+	b.Iter { => b.Keep(OggCrc32(data)) }
 }
 
 @Bench
@@ -176,12 +176,12 @@ fun BenchOggPacketDecode16KiB(b: ^testing.Bench) {
 		.Err(_) => emptyWire
 	}
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeOggPacketStream(wire) {
 			.Ok(reader) => b.Keep(reader.Packets().Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -193,7 +193,7 @@ fun BenchOggPacketEncode16KiB(b: ^testing.Bench) {
 		i += 1
 	}
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		var writer = NewOggPacketStream(0x12345678 as U32)
 		match writer.WritePacket(payload, 16384, true) {
 			.Ok(_) => {}
@@ -203,7 +203,7 @@ fun BenchOggPacketEncode16KiB(b: ^testing.Bench) {
 			.Ok(bytes) => b.Keep(bytes.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -211,12 +211,12 @@ fun BenchAudioMix10k(b: ^testing.Bench) {
 	let a = BenchStereoTone(10000, 48000)
 	let c = BenchStereoTone(10000, 48000)
 	b.SetBytes(10000 * 16)
-	b.Iter(() => {
+	b.Iter { =>
 		match Mix(a, c, 0.5, 0.5) {
 			.Ok(out) => b.Keep(out.samples.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -224,10 +224,10 @@ fun BenchAudioMixInto10k(b: ^testing.Bench) {
 	let a = BenchStereoTone(10000, 48000)
 	let c = BenchStereoTone(10000, 48000)
 	b.SetBytes(10000 * 16)
-	b.Iter(() => {
+	b.Iter { =>
 		match MixInto(a, c, 0.25) {
 			.Ok(out) => b.Keep(out.samples.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }

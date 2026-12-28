@@ -52,7 +52,9 @@ pub fun DecodeOggPacketStream(data: List[U8]) -> OggPacketStream ! AudioError {
 		.Ok(v) => v
 		.Err(e) => return .Err(e)
 	}
-	if pages.Len() == 0 { return .Ok(NewOggPacketStream(0 as U32)) }
+	if pages.Len() == 0 {
+		return .Ok(NewOggPacketStream(0 as U32))
+	}
 	match ValidateOggPageSequence(pages) {
 		.Ok(_) => {}
 		.Err(e) => return .Err(e)
@@ -101,7 +103,11 @@ pub fun DecodeOggPacketStream(data: List[U8]) -> OggPacketStream ! AudioError {
 				let isLastOnPage = emittedHere == completedOnPage
 				let pkt = OggPacket{
 					data: curBuf
-					granulePosition: if isLastOnPage { page.granulePosition } else { -1 }
+					granulePosition: if isLastOnPage {
+						page.granulePosition
+					} else {
+						-1
+					}
 					bos: packetStartedOnBos
 					eos: page.IsEos() && isLastOnPage
 					serialNumber: page.serialNumber
@@ -138,7 +144,9 @@ pub fun DecodeOggPacketStream(data: List[U8]) -> OggPacketStream ! AudioError {
 
 def OggPacketStream {
 	fun EmitPendingPage(var self, markEos: Bool) {
-		if self.pendingSegments.Len() == 0 && !markEos { return }
+		if self.pendingSegments.Len() == 0 && !markEos {
+			return
+		}
 		var flags: I64 = 0
 		if self.pendingContinued {
 			flags = flags | 0x01
@@ -149,7 +157,11 @@ def OggPacketStream {
 		if markEos {
 			flags = flags | 0x04
 		}
-		let granule = if self.pendingHasCompleted { self.pendingGranule } else { -1 }
+		let granule = if self.pendingHasCompleted {
+			self.pendingGranule
+		} else {
+			-1
+		}
 		let page = OggPage{
 			version: 0 as U8
 			headerType: flags as U8
@@ -248,7 +260,9 @@ def OggPacketStream {
 	/// Returns the next decoded `OggPacket`, or `.None` when all packets have been read.
 
 	pub fun ReadPacket(var self) -> ?OggPacket {
-		if self.readCursor >= self.packets.Len() { return .None }
+		if self.readCursor >= self.packets.Len() {
+			return .None
+		}
 		let pkt = self.packets[self.readCursor]
 		self.readCursor += 1
 		.Some(pkt)

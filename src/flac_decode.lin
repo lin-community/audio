@@ -25,7 +25,9 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 			.Ok(v) => v as I64
 			.Err(e) => return .Err(e)
 		}
-		if sync != 0x3FFE { return .Err(.CorruptData("invalid FLAC frame sync code")) }
+		if sync != 0x3FFE {
+			return .Err(.CorruptData("invalid FLAC frame sync code"))
+		}
 		let reserved0 = match br.ReadBits(1) {
 			.Ok(v) => v as I64
 			.Err(e) => return .Err(e)
@@ -75,7 +77,7 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 		} else if bsCode == 1 {
 			blockSize = 192
 		} else if bsCode >= 2 && bsCode <= 5 {
-			blockSize = 576 << bsCode - 2
+			blockSize = 576 << (bsCode - 2)
 		} else if bsCode == 6 {
 			let b = match br.ReadByte() {
 				.Ok(v) => v as I64
@@ -91,9 +93,9 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 				.Ok(v) => v as I64
 				.Err(e) => return .Err(e)
 			}
-			blockSize = (hi << 8 | lo) + 1
+			blockSize = ((hi << 8) | lo) + 1
 		} else {
-			blockSize = 256 << bsCode - 8
+			blockSize = 256 << (bsCode - 8)
 		}
 		if blockSize <= 0 || blockSize > FLAC_MAX_BLOCK_SIZE {
 			return .Err(.CorruptData("FLAC frame block size ${blockSize} exceeds limit ${FLAC_MAX_BLOCK_SIZE}"))
@@ -183,7 +185,7 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 		var c: I64 = 0
 		for c < frameChannels {
 			var subBps = frameBps
-			if chAssign == 8 && c == 1 || chAssign == 9 && c == 0 || chAssign == 10 && c == 1 {
+			if (chAssign == 8 && c == 1) || (chAssign == 9 && c == 0) || (chAssign == 10 && c == 1) {
 				subBps += 1
 			}
 			let sf = match DecodeFlacSubframe(var br, blockSize, subBps) {
@@ -221,8 +223,8 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 			for i < blockSize {
 				let s = side[i]
 				let m = (mid[i] << 1) + (s & 1)
-				mid[i] = m + s >> 1
-				side[i] = m - s >> 1
+				mid[i] = (m + s) >> 1
+				side[i] = (m - s) >> 1
 				i += 1
 			}
 		}
@@ -241,7 +243,7 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 			.Ok(v) => v as I64
 			.Err(e) => return .Err(e)
 		}
-		let expectedCrc16 = (hiCrc << 8 | loCrc) as U16
+		let expectedCrc16 = ((hiCrc << 8) | loCrc) as U16
 		let actualCrc16 = FlacCrc16(data, frameStartByte, crc16Pos)
 		if actualCrc16 != expectedCrc16 {
 			return .Err(.ChecksumMismatch("FLAC frame footer CRC-16 mismatch"))

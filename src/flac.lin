@@ -65,7 +65,9 @@ fun FlacTotalSamplesWithinBudget(totalSamples: I64, channels: I64) -> Bool {
 	if totalSamples < 0 || channels <= 0 || channels > FLAC_MAX_CHANNELS {
 		return false
 	}
-	if totalSamples > FLAC_MAX_TOTAL_SAMPLES { return false }
+	if totalSamples > FLAC_MAX_TOTAL_SAMPLES {
+		return false
+	}
 	let maxFramesByBytes = FLAC_MAX_DECODED_BYTES / (channels * FLAC_PCM_BYTES_PER_SAMPLE)
 	totalSamples <= maxFramesByBytes
 }
@@ -93,10 +95,10 @@ fun BuildFlacCrc8Table() -> FlacCrc8Table {
 		var c: I64 = i
 		var bit: I64 = 0
 		for bit < 8 {
-			if c & 0x80 != 0 {
-				c = (c << 1 ^ FLAC_CRC8_POLY) & 0xFF
+			if (c & 0x80) != 0 {
+				c = ((c << 1) ^ FLAC_CRC8_POLY) & 0xFF
 			} else {
-				c = c << 1 & 0xFF
+				c = (c << 1) & 0xFF
 			}
 			bit += 1
 		}
@@ -170,7 +172,9 @@ pub fun FlacCrc8UnlockGlobalForTest() {
 pub fun FlacCrc8ResetGlobalCacheForTest() -> Bool {
 	// SAFETY: test hook clears flacCrc8GlobalCache only while holding flacCrc8GlobalLock.
 	unsafe {
-		if !flacCrc8GlobalLock.CompareExchange(false, true) { return false }
+		if !flacCrc8GlobalLock.CompareExchange(false, true) {
+			return false
+		}
 		flacCrc8GlobalCache = .None
 		flacCrc8GlobalLock.Store(false)
 		true
@@ -182,7 +186,9 @@ pub fun FlacCrc8ResetGlobalCacheForTest() -> Bool {
 pub fun FlacCrc8GlobalCacheReadyForTest() -> Bool {
 	// SAFETY: test hook reads flacCrc8GlobalCache only while holding flacCrc8GlobalLock.
 	unsafe {
-		if !flacCrc8GlobalLock.CompareExchange(false, true) { return false }
+		if !flacCrc8GlobalLock.CompareExchange(false, true) {
+			return false
+		}
 		let ready = match flacCrc8GlobalCache {
 			.Some(_) => true
 			.None => false
@@ -223,7 +229,7 @@ pub fun FlacCrc8(data: List[U8], start: I64, endExclusive: I64) -> U8 {
 	var crc: U8 = 0u8
 	var i = start
 	for i < endExclusive {
-		crc = tbl[(crc ^ data[i]) as I64 & 0xFF]
+		crc = tbl[((crc ^ data[i]) as I64) & 0xFF]
 		i += 1
 	}
 	crc
@@ -252,10 +258,10 @@ fun BuildFlacCrc16Table() -> FlacCrc16Table {
 		var c: I64 = i << 8
 		var bit: I64 = 0
 		for bit < 8 {
-			if c & 0x8000 != 0 {
-				c = (c << 1 ^ FLAC_CRC16_POLY) & 0xFFFF
+			if (c & 0x8000) != 0 {
+				c = ((c << 1) ^ FLAC_CRC16_POLY) & 0xFFFF
 			} else {
-				c = c << 1 & 0xFFFF
+				c = (c << 1) & 0xFFFF
 			}
 			bit += 1
 		}
@@ -329,7 +335,9 @@ pub fun FlacCrc16UnlockGlobalForTest() {
 pub fun FlacCrc16ResetGlobalCacheForTest() -> Bool {
 	// SAFETY: test hook clears flacCrc16GlobalCache only while holding flacCrc16GlobalLock.
 	unsafe {
-		if !flacCrc16GlobalLock.CompareExchange(false, true) { return false }
+		if !flacCrc16GlobalLock.CompareExchange(false, true) {
+			return false
+		}
 		flacCrc16GlobalCache = .None
 		flacCrc16GlobalLock.Store(false)
 		true
@@ -341,7 +349,9 @@ pub fun FlacCrc16ResetGlobalCacheForTest() -> Bool {
 pub fun FlacCrc16GlobalCacheReadyForTest() -> Bool {
 	// SAFETY: test hook reads flacCrc16GlobalCache only while holding flacCrc16GlobalLock.
 	unsafe {
-		if !flacCrc16GlobalLock.CompareExchange(false, true) { return false }
+		if !flacCrc16GlobalLock.CompareExchange(false, true) {
+			return false
+		}
 		let ready = match flacCrc16GlobalCache {
 			.Some(_) => true
 			.None => false
@@ -382,8 +392,8 @@ pub fun FlacCrc16(data: List[U8], start: I64, endExclusive: I64) -> U16 {
 	var crc: I64 = 0
 	var i = start
 	for i < endExclusive {
-		let idx = (crc >> 8 ^ data[i] as I64) & 0xFF
-		crc = crc << 8 & 0xFFFF ^ tbl[idx] as I64
+		let idx = ((crc >> 8) ^ (data[i] as I64)) & 0xFF
+		crc = ((crc << 8) & 0xFFFF) ^ (tbl[idx] as I64)
 		i += 1
 	}
 	crc as U16

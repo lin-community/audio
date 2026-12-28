@@ -65,11 +65,7 @@ fun TestLazyTablesConcurrentInitialization(t: ^testing.Test) {
 			if crc == 0u32 && c8 == 0u8 && c16 == 0u16 {
 				ok = false
 			}
-			if ok {
-				1
-			} else {
-				0
-			}
+			if ok { 1 } else { 0 }
 		})
 
 		i += 1
@@ -221,11 +217,7 @@ fun TestLazyTablesConcurrentColdHotStress(t: ^testing.Test) {
 					}
 					iter += 1
 				}
-				if ok {
-					1
-				} else {
-					0
-				}
+				if ok { 1 } else { 0 }
 			})
 
 			i += 1
@@ -385,7 +377,8 @@ fun TestAtomicGlobalCacheColdConcurrentInitialization(t: ^testing.Test) {
 							} else {
 								var b: I64 = 0
 								for b < spec.Len() {
-									if math.Abs(spec[b].re - goldenSpec[b].re) > 1e-9 || math.Abs(spec[b].im - goldenSpec[b].im) > 1e-9 {
+									if math.Abs(spec[b].re - goldenSpec[b].re) > 1e-9 ||
+											math.Abs(spec[b].im - goldenSpec[b].im) > 1e-9 {
 										ok = false
 									}
 									b += 1
@@ -402,11 +395,7 @@ fun TestAtomicGlobalCacheColdConcurrentInitialization(t: ^testing.Test) {
 					}
 					iter += 1
 				}
-				if ok {
-					1
-				} else {
-					0
-				}
+				if ok { 1 } else { 0 }
 			})
 			i += 1
 		}

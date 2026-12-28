@@ -47,7 +47,9 @@ pub fun NewBuffer(sampleRate: I64, channels: I64, samples: List[F64]) -> AudioBu
 	if sampleRate <= 0 {
 		return .Err(.InvalidParameter("sampleRate must be positive"))
 	}
-	if channels <= 0 { return .Err(.InvalidParameter("channels must be positive")) }
+	if channels <= 0 {
+		return .Err(.InvalidParameter("channels must be positive"))
+	}
 	if samples.Len() % channels != 0 {
 		return .Err(.InvalidParameter("samples length must be divisible by channels"))
 	}
@@ -59,7 +61,9 @@ pub fun Silence(sampleRate: I64, channels: I64, frameCount: I64) -> AudioBuffer 
 	if sampleRate <= 0 {
 		return .Err(.InvalidParameter("sampleRate must be positive"))
 	}
-	if channels <= 0 { return .Err(.InvalidParameter("channels must be positive")) }
+	if channels <= 0 {
+		return .Err(.InvalidParameter("channels must be positive"))
+	}
 	if frameCount < 0 {
 		return .Err(.InvalidParameter("frameCount must be non-negative"))
 	}
@@ -76,14 +80,18 @@ pub fun Silence(sampleRate: I64, channels: I64, frameCount: I64) -> AudioBuffer 
 def AudioBuffer {
 	/// Returns the number of multi-channel sample frames in this buffer.
 	pub fun FrameCount(self) -> I64 {
-		if self.channels <= 0 { return 0 }
+		if self.channels <= 0 {
+			return 0
+		}
 		self.samples.Len() / self.channels
 	}
 
 	/// Returns the playback duration of this buffer in seconds.
 
 	pub fun DurationSeconds(self) -> F64 {
-		if self.sampleRate <= 0 || self.channels <= 0 { return 0.0 }
+		if self.sampleRate <= 0 || self.channels <= 0 {
+			return 0.0
+		}
 		self.FrameCount() as F64 / self.sampleRate as F64
 	}
 
@@ -105,7 +113,9 @@ def AudioBuffer {
 	/// Returns the root-mean-square (RMS) level across all samples.
 
 	pub fun Rms(self) -> F64 {
-		if self.samples.Len() == 0 { return 0.0 }
+		if self.samples.Len() == 0 {
+			return 0.0
+		}
 		var sumSq = 0.0
 		var i: I64 = 0
 		for i < self.samples.Len() {
@@ -119,9 +129,13 @@ def AudioBuffer {
 	/// Returns the sample value at `(frame, channel)`, or `0.0` if out of bounds.
 
 	pub fun SampleAt(self, frame: I64, channel: I64) -> F64 {
-		if frame < 0 || channel < 0 || channel >= self.channels { return 0.0 }
+		if frame < 0 || channel < 0 || channel >= self.channels {
+			return 0.0
+		}
 		let idx = frame * self.channels + channel
-		if idx < 0 || idx >= self.samples.Len() { return 0.0 }
+		if idx < 0 || idx >= self.samples.Len() {
+			return 0.0
+		}
 		self.samples[idx]
 	}
 
@@ -140,7 +154,9 @@ def AudioBuffer {
 	/// Downmixes this buffer to mono by averaging all channels per frame.
 
 	pub fun ToMono(self) -> AudioBuffer {
-		if self.channels <= 1 { return self.Clone() }
+		if self.channels <= 1 {
+			return self.Clone()
+		}
 		let frames = self.FrameCount()
 		let invCh = 1.0 / self.channels as F64
 		let out: List[F64] = []
@@ -163,7 +179,9 @@ def AudioBuffer {
 	/// Mono buffers are duplicated across L/R; multi-channel buffers keep channels 0 and 1.
 
 	pub fun ToStereo(self) -> AudioBuffer {
-		if self.channels == 2 { return self.Clone() }
+		if self.channels == 2 {
+			return self.Clone()
+		}
 		let frames = self.FrameCount()
 		let out: List[F64] = []
 		if self.channels == 1 {
@@ -226,8 +244,12 @@ def AudioBuffer {
 
 	pub fun Normalize(self, targetPeak: F64) -> AudioBuffer {
 		let peak = self.Peak()
-		if peak == 0.0 || targetPeak < 0.0 { return self.Clone() }
-		if targetPeak == 0.0 { return self.ApplyGain(0.0) }
+		if peak == 0.0 || targetPeak < 0.0 {
+			return self.Clone()
+		}
+		if targetPeak == 0.0 {
+			return self.ApplyGain(0.0)
+		}
 		self.ApplyGain(targetPeak / peak)
 	}
 }
@@ -431,7 +453,9 @@ fun ClampSample(x: F64) -> F64 {
 }
 
 fun MatchAscii4(data: List[U8], off: I64, a: U8, b: U8, c: U8, d: U8) -> Bool {
-	if off < 0 || off + 4 > data.Len() { return false }
+	if off < 0 || off + 4 > data.Len() {
+		return false
+	}
 	data[off] == a && data[off + 1] == b && data[off + 2] == c && data[off + 3] == d
 }
 
@@ -443,25 +467,17 @@ fun PushAscii4(out: List[U8], a: U8, b: U8, c: U8, d: U8) {
 }
 
 fun ReadLeU16(buf: List[U8], off: I64) -> I64 {
-	buf[off] as I64 | buf[off + 1] as I64 << 8
+	(buf[off] as I64) | ((buf[off + 1] as I64) << 8)
 }
 
 fun ReadLeI16(buf: List[U8], off: I64) -> I64 {
 	let u = ReadLeU16(buf, off)
-	if u >= 32768 {
-		u - 65536
-	} else {
-		u
-	}
+	if u >= 32768 { u - 65536 } else { u }
 }
 
 fun ReadLeI24(buf: List[U8], off: I64) -> I64 {
-	let u = buf[off] as I64 | buf[off + 1] as I64 << 8 | buf[off + 2] as I64 << 16
-	if u >= 8388608 {
-		u - 16777216
-	} else {
-		u
-	}
+	let u = (buf[off] as I64) | ((buf[off + 1] as I64) << 8) | ((buf[off + 2] as I64) << 16)
+	if u >= 8388608 { u - 16777216 } else { u }
 }
 
 fun ReadLeU32(buf: List[U8], off: I64) -> U32 {
@@ -469,22 +485,18 @@ fun ReadLeU32(buf: List[U8], off: I64) -> U32 {
 	let b1 = buf[off + 1] as U32
 	let b2 = buf[off + 2] as U32
 	let b3 = buf[off + 3] as U32
-	b0 | b1 << 8 as U32 | b2 << 16 as U32 | b3 << 24 as U32
+	b0 | (b1 << (8 as U32)) | (b2 << (16 as U32)) | (b3 << (24 as U32))
 }
 
 fun ReadLeI32(buf: List[U8], off: I64) -> I64 {
 	let u = ReadLeU32(buf, off) as I64
-	if u >= 2147483648 {
-		u - 4294967296
-	} else {
-		u
-	}
+	if u >= 2147483648 { u - 4294967296 } else { u }
 }
 
 fun ReadLeU64(buf: List[U8], off: I64) -> U64 {
 	let lo = ReadLeU32(buf, off) as U64
 	let hi = ReadLeU32(buf, off + 4) as U64
-	lo | hi << 32 as U64
+	lo | (hi << (32 as U64))
 }
 
 fun ReadLeI64(buf: List[U8], off: I64) -> I64 {
@@ -493,33 +505,33 @@ fun ReadLeI64(buf: List[U8], off: I64) -> I64 {
 
 fun PushLeU16(out: List[U8], v: I64) {
 	out.Push((v & 0xFF) as U8)
-	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push(((v >> 8) & 0xFF) as U8)
 }
 
 fun PushLeU24(out: List[U8], v: I64) {
 	out.Push((v & 0xFF) as U8)
-	out.Push((v >> 8 & 0xFF) as U8)
-	out.Push((v >> 16 & 0xFF) as U8)
+	out.Push(((v >> 8) & 0xFF) as U8)
+	out.Push(((v >> 16) & 0xFF) as U8)
 }
 
 fun PushLeU32(out: List[U8], v: U32) {
-	out.Push((v & 0xFF as U32) as U8)
-	out.Push((v >> 8 as U32 & 0xFF as U32) as U8)
-	out.Push((v >> 16 as U32 & 0xFF as U32) as U8)
-	out.Push((v >> 24 as U32 & 0xFF as U32) as U8)
+	out.Push((v & (0xFF as U32)) as U8)
+	out.Push(((v >> (8 as U32)) & (0xFF as U32)) as U8)
+	out.Push(((v >> (16 as U32)) & (0xFF as U32)) as U8)
+	out.Push(((v >> (24 as U32)) & (0xFF as U32)) as U8)
 }
 
 fun PushLeU64(out: List[U8], v: U64) {
-	PushLeU32(out, (v & 0xFFFFFFFF as U64) as U32)
-	PushLeU32(out, (v >> 32 as U64 & 0xFFFFFFFF as U64) as U32)
+	PushLeU32(out, (v & (0xFFFFFFFF as U64)) as U32)
+	PushLeU32(out, ((v >> (32 as U64)) & (0xFFFFFFFF as U64)) as U32)
 }
 
 fun ReadBeU16(buf: List[U8], off: I64) -> I64 {
-	buf[off] as I64 << 8 | buf[off + 1] as I64
+	((buf[off] as I64) << 8) | (buf[off + 1] as I64)
 }
 
 fun ReadBeU24(buf: List[U8], off: I64) -> I64 {
-	buf[off] as I64 << 16 | buf[off + 1] as I64 << 8 | buf[off + 2] as I64
+	((buf[off] as I64) << 16) | ((buf[off + 1] as I64) << 8) | (buf[off + 2] as I64)
 }
 
 fun ReadBeU32(buf: List[U8], off: I64) -> U32 {
@@ -527,17 +539,17 @@ fun ReadBeU32(buf: List[U8], off: I64) -> U32 {
 	let b1 = buf[off + 1] as U32
 	let b2 = buf[off + 2] as U32
 	let b3 = buf[off + 3] as U32
-	b0 << 24 as U32 | b1 << 16 as U32 | b2 << 8 as U32 | b3
+	(b0 << (24 as U32)) | (b1 << (16 as U32)) | (b2 << (8 as U32)) | b3
 }
 
 fun PushBeU16(out: List[U8], v: I64) {
-	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push(((v >> 8) & 0xFF) as U8)
 	out.Push((v & 0xFF) as U8)
 }
 
 fun PushBeU24(out: List[U8], v: I64) {
-	out.Push((v >> 16 & 0xFF) as U8)
-	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push(((v >> 16) & 0xFF) as U8)
+	out.Push(((v >> 8) & 0xFF) as U8)
 	out.Push((v & 0xFF) as U8)
 }
 
@@ -554,7 +566,7 @@ fun HexBytes(bytes: List[U8]) -> String {
 	var i: I64 = 0
 	for i < bytes.Len() {
 		let b = bytes[i] as I64
-		sb.AppendByte(HexNibble(b >> 4 & 0xF))
+		sb.AppendByte(HexNibble((b >> 4) & 0xF))
 		sb.AppendByte(HexNibble(b & 0xF))
 		i += 1
 	}
@@ -565,7 +577,7 @@ fun HexU32(v: U32) -> String {
 	let sb = StringBuilder.New()
 	var shift: I64 = 28
 	for shift >= 0 {
-		let nib = (v >> shift as U32 & 0xF as U32) as I64
+		let nib = ((v >> (shift as U32)) & (0xF as U32)) as I64
 		sb.AppendByte(HexNibble(nib))
 		shift -= 4
 	}

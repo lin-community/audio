@@ -22,8 +22,12 @@ fun FlacPredictNext(samples: List[I64], pred: FlacResidualPredictor) -> I64 {
 		}
 		return sum >> pred.qlpShift
 	}
-	if pred.order == 1 { return samples[n - 1] }
-	if pred.order == 2 { return 2 * samples[n - 1] - samples[n - 2] }
+	if pred.order == 1 {
+		return samples[n - 1]
+	}
+	if pred.order == 2 {
+		return 2 * samples[n - 1] - samples[n - 2]
+	}
 	if pred.order == 3 {
 		return 3 * samples[n - 1] - 3 * samples[n - 2] + samples[n - 3]
 	}
@@ -36,7 +40,12 @@ fun FlacPredictNext(samples: List[I64], pred: FlacResidualPredictor) -> I64 {
 // Decodes RICE / RICE2 residuals directly into the reconstructed sample list,
 // applying the FIXED or LPC predictor on the fly so no temporary residual list
 // is allocated and each residual is visited exactly once.
-fun DecodeFlacResidualInto(var br: FlacBitReader, samples: List[I64], blockSize: I64, pred: FlacResidualPredictor) -> Unit ! AudioError {
+fun DecodeFlacResidualInto(
+	var br: FlacBitReader,
+	samples: List[I64],
+	blockSize: I64,
+	pred: FlacResidualPredictor,
+) -> Unit ! AudioError {
 	if blockSize <= 0 || blockSize > FLAC_MAX_BLOCK_SIZE {
 		return .Err(.CorruptData("FLAC residual block size ${blockSize} out of range"))
 	}
@@ -66,7 +75,11 @@ fun DecodeFlacResidualInto(var br: FlacBitReader, samples: List[I64], blockSize:
 
 	var p: I64 = 0
 	for p < numPartitions {
-		let count = if p == 0 { basePartLen - pred.order } else { basePartLen }
+		let count = if p == 0 {
+			basePartLen - pred.order
+		} else {
+			basePartLen
+		}
 		let riceParam = match br.ReadBits(paramBits) {
 			.Ok(v) => v as I64
 			.Err(e) => return .Err(e)
@@ -103,9 +116,13 @@ fun DecodeFlacResidualInto(var br: FlacBitReader, samples: List[I64], blockSize:
 					.Ok(v) => v
 					.Err(e) => return .Err(e)
 				}
-				let folded = q as U64 << riceParam as U64 | r
-				let half = (folded >> 1 as U64) as I64
-				let signedVal = if folded & 1 as U64 == 0 as U64 { half } else { -half - 1 }
+				let folded = ((q as U64) << (riceParam as U64)) | r
+				let half = (folded >> (1 as U64)) as I64
+				let signedVal = if (folded & (1 as U64)) == 0 as U64 {
+					half
+				} else {
+					-half - 1
+				}
 				samples.Push(FlacPredictNext(samples, pred) + signedVal)
 				i += 1
 			}

@@ -18,7 +18,9 @@ pub fun ResampleLinear(buf: AudioBuffer, targetSampleRate: I64) -> AudioBuffer !
 	if srcFrames == 0 {
 		return .Ok(AudioBuffer{ sampleRate: targetSampleRate; channels: buf.channels; samples: [] })
 	}
-	if targetSampleRate == buf.sampleRate { return .Ok(buf.Clone()) }
+	if targetSampleRate == buf.sampleRate {
+		return .Ok(buf.Clone())
+	}
 
 	let ratio = buf.sampleRate as F64 / targetSampleRate as F64
 	var dstFrames = math.Round(srcFrames as F64 / ratio) as I64
@@ -37,7 +39,11 @@ pub fun ResampleLinear(buf: AudioBuffer, targetSampleRate: I64) -> AudioBuffer !
 		if idx0 >= srcFrames {
 			idx0 = lastFrame
 		}
-		let idx1 = if idx0 + 1 >= srcFrames { lastFrame } else { idx0 + 1 }
+		let idx1 = if idx0 + 1 >= srcFrames {
+			lastFrame
+		} else {
+			idx0 + 1
+		}
 
 		let base0 = idx0 * ch
 		let base1 = idx1 * ch
@@ -56,7 +62,9 @@ pub fun ResampleLinear(buf: AudioBuffer, targetSampleRate: I64) -> AudioBuffer !
 }
 
 fun Sinc(x: F64) -> F64 {
-	if math.Abs(x) < 1e-12 { return 1.0 }
+	if math.Abs(x) < 1e-12 {
+		return 1.0
+	}
 	let px = math.PI * x
 	math.Sin(px) / px
 }
@@ -75,11 +83,7 @@ fun GcdI64(a: I64, b: I64) -> I64 {
 		x = y
 		y = r
 	}
-	if x < 0 {
-		-x
-	} else {
-		x
-	}
+	if x < 0 { -x } else { x }
 }
 
 // SAFETY: caller must ensure srcPtr and rowPtr are valid for at least taps F64 elements.
@@ -161,7 +165,21 @@ unsafe fun SincDotStereoInterior(srcPtr: *F64, rowPtr: *F64, taps: I64, dstPtr: 
 
 // SAFETY: caller must ensure all pointers cover their respective source, kernel, output, and accumulator buffers for dstFrames.
 @NoGC
-unsafe fun ResampleSincTableKernel(srcPtr: *F64, kernelPtr: *F64, invSumsPtr: *F64, outPtr: *F64, accPtr: *F64, lastFrame: I64, ch: I64, hw: I64, taps: I64, wholeStep: I64, remStep: I64, denRate: I64, dstFrames: I64) {
+unsafe fun ResampleSincTableKernel(
+	srcPtr: *F64,
+	kernelPtr: *F64,
+	invSumsPtr: *F64,
+	outPtr: *F64,
+	accPtr: *F64,
+	lastFrame: I64,
+	ch: I64,
+	hw: I64,
+	taps: I64,
+	wholeStep: I64,
+	remStep: I64,
+	denRate: I64,
+	dstFrames: I64,
+) {
 	var centerFloor: I64 = 0
 	var phaseRem: I64 = 0
 	var df: I64 = 0
@@ -234,12 +252,18 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 	if buf.sampleRate <= 0 || buf.channels <= 0 {
 		return .Err(.InvalidParameter("source buffer has invalid sampleRate or channels"))
 	}
-	let hw = if halfWindow < 2 { RESAMPLE_SINC_DEFAULT_HALF_WINDOW } else { halfWindow }
+	let hw = if halfWindow < 2 {
+		RESAMPLE_SINC_DEFAULT_HALF_WINDOW
+	} else {
+		halfWindow
+	}
 	let srcFrames = buf.FrameCount()
 	if srcFrames == 0 {
 		return .Ok(AudioBuffer{ sampleRate: targetSampleRate; channels: buf.channels; samples: [] })
 	}
-	if targetSampleRate == buf.sampleRate { return .Ok(buf.Clone()) }
+	if targetSampleRate == buf.sampleRate {
+		return .Ok(buf.Clone())
+	}
 
 	let ratio = buf.sampleRate as F64 / targetSampleRate as F64
 	let cutoff = math.Min(1.0, targetSampleRate as F64 / buf.sampleRate as F64)
@@ -308,13 +332,21 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 			for j < taps {
 				let d = p - offsets[j]
 				let win = 0.5 * (1.0 + (winCosP * winCosOff[j] + winSinP * winSinOff[j]))
-				let sincTerm = if math.Abs(d * cutoff) < 1e-12 { cutoff } else { (sincSinP * sincCosOff[j] - sincCosP * sincSinOff[j]) / (math.PI * d) }
+				let sincTerm = if math.Abs(d * cutoff) < 1e-12 {
+					cutoff
+				} else {
+					(sincSinP * sincCosOff[j] - sincCosP * sincSinOff[j]) / (math.PI * d)
+				}
 				let w = sincTerm * win
 				kernel.Push(w)
 				weightSum += w
 				j += 1
 			}
-			invSums.Push(if math.Abs(weightSum) > 1e-12 { 1.0 / weightSum } else { 1.0 })
+			invSums.Push(if math.Abs(weightSum) > 1e-12 {
+				1.0 / weightSum
+			} else {
+				1.0
+			})
 			phaseIdx += 1
 		}
 
@@ -325,7 +357,21 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 			// buf.samples >= (lastFrame+1)*ch, kernel == denRate*taps, invSums == denRate,
 			// out cap >= dstFrames*ch, acc len == ch.
 			unsafe {
-				ResampleSincTableKernel(buf.samples.AsPtr(), kernel.AsPtr(), invSums.AsPtr(), out.AsPtr(), acc.AsPtr(), lastFrame, ch, hw, taps, wholeStep, remStep, denRate, dstFrames)
+				ResampleSincTableKernel(
+					buf.samples.AsPtr(),
+					kernel.AsPtr(),
+					invSums.AsPtr(),
+					out.AsPtr(),
+					acc.AsPtr(),
+					lastFrame,
+					ch,
+					hw,
+					taps,
+					wholeStep,
+					remStep,
+					denRate,
+					dstFrames,
+				)
 				out.SetLen(totalOut)
 			}
 		}
@@ -370,7 +416,11 @@ pub fun ResampleSinc(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -
 			k += 1
 		}
 
-		let invW = if math.Abs(weightSum) > 1e-12 { 1.0 / weightSum } else { 1.0 }
+		let invW = if math.Abs(weightSum) > 1e-12 {
+			1.0 / weightSum
+		} else {
+			1.0
+		}
 		var ci: I64 = 0
 		for ci < ch {
 			out.Push(acc[ci] * invW)

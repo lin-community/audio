@@ -20,7 +20,7 @@ fun ScalarSincRef(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -> A
 	for df < dstFrames {
 		let center = df as F64 * ratio
 		let centerFloor = math.Floor(center) as I64
-		var acc: List[F64] = []
+		let acc: List[F64] = []
 		var c: I64 = 0
 		for c < ch {
 			acc.Push(0.0)
@@ -33,7 +33,11 @@ fun ScalarSincRef(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -> A
 			if math.Abs(d) <= hwF {
 				let win = 0.5 * (1.0 + math.Cos(math.PI * d / hwF))
 				let x = d * cutoff
-				let s = if math.Abs(x) < 1e-12 { 1.0 } else { math.Sin(math.PI * x) / (math.PI * x) }
+				let s = if math.Abs(x) < 1e-12 {
+					1.0
+				} else {
+					math.Sin(math.PI * x) / (math.PI * x)
+				}
 				let w = cutoff * s * win
 				weightSum += w
 				let clampedK = if k < 0 {
@@ -51,7 +55,11 @@ fun ScalarSincRef(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -> A
 			}
 			k += 1
 		}
-		let invW = if math.Abs(weightSum) > 1e-12 { 1.0 / weightSum } else { 1.0 }
+		let invW = if math.Abs(weightSum) > 1e-12 {
+			1.0 / weightSum
+		} else {
+			1.0
+		}
 		var ci: I64 = 0
 		for ci < ch {
 			out.Push(acc[ci] * invW)
@@ -62,7 +70,14 @@ fun ScalarSincRef(buf: AudioBuffer, targetSampleRate: I64, halfWindow: I64) -> A
 	AudioBuffer{ sampleRate: targetSampleRate; channels: ch; samples: out }
 }
 
-fun ScalarWavHeaderRef(out: List[U8], formatTag: I64, channels: I64, sampleRate: I64, bitsPerSample: I64, dataSize: I64) {
+fun ScalarWavHeaderRef(
+	out: List[U8],
+	formatTag: I64,
+	channels: I64,
+	sampleRate: I64,
+	bitsPerSample: I64,
+	dataSize: I64,
+) {
 	let blockAlign = channels * (bitsPerSample / 8)
 	let byteRate = sampleRate * blockAlign
 	let riffSize = 36 + dataSize + (dataSize & 1)
@@ -301,7 +316,10 @@ fun TestFftNoGcMatchesNaiveDft(t: ^testing.Test) {
 @Test
 fun TestWavEncodeByteExactEquivalence(t: ^testing.Test) {
 	// Edge cases including clipping, half-way ties, ulp-below-half, and alternating stereo signs.
-	let edgeSamples: List[F64] = [-2.0, -1.0, -0.99999, -0.5 / 32768.0, -0.49999 / 32768.0, 0.0, 0.49999 / 32768.0, 0.49999999999999994 / 32768.0, 0.5 / 32768.0, 1.0 - 1.0 / 32768.0, 1.0, 2.0]
+	let edgeSamples: List[F64] = [
+		-2.0, -1.0, -0.99999, -0.5 / 32768.0, -0.49999 / 32768.0, 0.0, 0.49999 / 32768.0,
+		0.49999999999999994 / 32768.0, 0.5 / 32768.0, 1.0 - 1.0 / 32768.0, 1.0, 2.0,
+	]
 	let edgeBuf = AudioBuffer{ sampleRate: 48000; channels: 2; samples: edgeSamples }
 
 	// Build scalar reference WAV16.

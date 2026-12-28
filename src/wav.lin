@@ -46,7 +46,7 @@ fun Pow2F64(exp: I64) -> F64 {
 		var e = exp
 		var base = 2.0
 		for e > 0 {
-			if e & 1 != 0 {
+			if (e & 1) != 0 {
 				res *= base
 			}
 			base *= base
@@ -56,7 +56,7 @@ fun Pow2F64(exp: I64) -> F64 {
 		var e = -exp
 		var base = 0.5
 		for e > 0 {
-			if e & 1 != 0 {
+			if (e & 1) != 0 {
 				res *= base
 			}
 			base *= base
@@ -68,37 +68,43 @@ fun Pow2F64(exp: I64) -> F64 {
 
 /// Decodes a 32-bit IEEE 754 single-precision bit pattern into an exact `F64` (pure safe arithmetic).
 pub fun DecodeF32Bits(bits: U32) -> F64 {
-	let neg = bits >> 31 as U32 != 0 as U32
-	let exp = (bits >> 23 as U32 & 0xFF as U32) as I64
-	let mant = (bits & 0x7FFFFF as U32) as I64
+	let neg = (bits >> (31 as U32)) != 0 as U32
+	let exp = ((bits >> (23 as U32)) & (0xFF as U32)) as I64
+	let mant = (bits & (0x7FFFFF as U32)) as I64
 	var val = 0.0
 	if exp == 0 {
-		if mant == 0 { return 0.0 }
+		if mant == 0 {
+			return 0.0
+		}
 		val = mant as F64 * Pow2F64(-149)
 	} else if exp == 255 {
-		if mant != 0 { return 0.0 }
+		if mant != 0 {
+			return 0.0
+		}
 		val = 3.4028234663852886e38
 	} else {
 		val = (1.0 + mant as F64 / 8388608.0) * Pow2F64(exp - 127)
 	}
-	if neg {
-		-val
-	} else {
-		val
-	}
+	if neg { -val } else { val }
 }
 
 /// Encodes an `F64` into an IEEE 754 binary32 bit pattern using round-to-nearest-even (pure safe arithmetic).
 pub fun EncodeF32Bits(v: F64) -> U32 {
-	if v != v { return 0x7FC00000 as U32 }
-	if v == 0.0 { return 0 as U32 }
+	if v != v {
+		return 0x7FC00000 as U32
+	}
+	if v == 0.0 {
+		return 0 as U32
+	}
 	var sign: U32 = 0 as U32
 	var x = v
 	if x < 0.0 {
 		sign = 0x80000000 as U32
 		x = -x
 	}
-	if x > 3.4028234663852886e38 { return sign | 0x7F800000 as U32 }
+	if x > 3.4028234663852886e38 {
+		return sign | (0x7F800000 as U32)
+	}
 	var e: I64 = 0
 	for x >= 65536.0 {
 		x *= 0.0000152587890625
@@ -117,22 +123,26 @@ pub fun EncodeF32Bits(v: F64) -> U32 {
 		e -= 1
 	}
 	if e < -126 {
-		if e < -150 { return sign }
+		if e < -150 {
+			return sign
+		}
 		let scaled = x * Pow2F64(e + 149)
 		let fl = math.Floor(scaled)
 		let frac = scaled - fl
 		var mant = fl as I64
-		if frac > 0.5 || frac == 0.5 && mant & 1 != 0 {
+		if frac > 0.5 || (frac == 0.5 && (mant & 1) != 0) {
 			mant += 1
 		}
-		if mant >= 0x800000 { return sign | 0x00800000 as U32 }
-		return sign | mant as U32
+		if mant >= 0x800000 {
+			return sign | (0x00800000 as U32)
+		}
+		return sign | (mant as U32)
 	}
 	let fracBits = (x - 1.0) * 8388608.0
 	let fl = math.Floor(fracBits)
 	let rem = fracBits - fl
 	var mant = fl as I64
-	if rem > 0.5 || rem == 0.5 && mant & 1 != 0 {
+	if rem > 0.5 || (rem == 0.5 && (mant & 1) != 0) {
 		mant += 1
 	}
 	var expBits = e + 127
@@ -140,13 +150,17 @@ pub fun EncodeF32Bits(v: F64) -> U32 {
 		mant = 0
 		expBits += 1
 	}
-	if expBits >= 255 { return sign | 0x7F800000 as U32 }
-	sign | expBits as U32 << 23 as U32 | mant as U32
+	if expBits >= 255 {
+		return sign | (0x7F800000 as U32)
+	}
+	sign | ((expBits as U32) << (23 as U32)) | (mant as U32)
 }
 
 /// Parses and validates RIFF WAVE container headers without decoding sample payloads.
 pub fun InspectWav(data: List[U8]) -> WavInfo ! AudioError {
-	if data.Len() < 12 { return .Err(.UnexpectedEof("RIFF WAVE header")) }
+	if data.Len() < 12 {
+		return .Err(.UnexpectedEof("RIFF WAVE header"))
+	}
 	if !MatchAscii4(data, 0, 0x52 as U8, 0x49 as U8, 0x46 as U8, 0x46 as U8) {
 		return .Err(.InvalidHeader("missing RIFF magic"))
 	}
@@ -154,7 +168,9 @@ pub fun InspectWav(data: List[U8]) -> WavInfo ! AudioError {
 		return .Err(.InvalidHeader("missing WAVE form type"))
 	}
 	let riffSize = ReadLeU32(data, 4) as I64
-	if riffSize < 4 { return .Err(.InvalidHeader("RIFF chunk size too small")) }
+	if riffSize < 4 {
+		return .Err(.InvalidHeader("RIFF chunk size too small"))
+	}
 	let riffEnd = 8 + riffSize
 	if riffEnd > data.Len() {
 		return .Err(.UnexpectedEof("RIFF payload truncated beyond file size"))
@@ -173,11 +189,15 @@ pub fun InspectWav(data: List[U8]) -> WavInfo ! AudioError {
 
 	var pos: I64 = 12
 	for pos < riffEnd {
-		if pos + 8 > riffEnd { return .Err(.UnexpectedEof("WAV subchunk header")) }
+		if pos + 8 > riffEnd {
+			return .Err(.UnexpectedEof("WAV subchunk header"))
+		}
 		let chunkSize = ReadLeU32(data, pos + 4) as I64
 		let payloadStart = pos + 8
 		let payloadEnd = payloadStart + chunkSize
-		if payloadEnd > riffEnd { return .Err(.UnexpectedEof("WAV subchunk payload")) }
+		if payloadEnd > riffEnd {
+			return .Err(.UnexpectedEof("WAV subchunk payload"))
+		}
 
 		// "fmt "
 		if MatchAscii4(data, pos, 0x66 as U8, 0x6D as U8, 0x74 as U8, 0x20 as U8) {
@@ -209,7 +229,20 @@ pub fun InspectWav(data: List[U8]) -> WavInfo ! AudioError {
 				// Validate the complete KSDATAFORMAT_SUBTYPE GUID: bytes 24..27 hold
 				// Data1 (the 32-bit subformat tag, with high 16 bits always zero), and
 				// 28..39 the fixed tail `{0000-0010-8000-00AA00389B71}` body.
-				if data[payloadStart + 26] != 0x00 as U8 || data[payloadStart + 27] != 0x00 as U8 || data[payloadStart + 28] != 0x00 as U8 || data[payloadStart + 29] != 0x00 as U8 || data[payloadStart + 30] != 0x10 as U8 || data[payloadStart + 31] != 0x00 as U8 || data[payloadStart + 32] != 0x80 as U8 || data[payloadStart + 33] != 0x00 as U8 || data[payloadStart + 34] != 0x00 as U8 || data[payloadStart + 35] != 0xAA as U8 || data[payloadStart + 36] != 0x00 as U8 || data[payloadStart + 37] != 0x38 as U8 || data[payloadStart + 38] != 0x9B as U8 || data[payloadStart + 39] != 0x71 as U8 {
+				if data[payloadStart + 26] != 0x00 as U8 ||
+						data[payloadStart + 27] != 0x00 as U8 ||
+						data[payloadStart + 28] != 0x00 as U8 ||
+						data[payloadStart + 29] != 0x00 as U8 ||
+						data[payloadStart + 30] != 0x10 as U8 ||
+						data[payloadStart + 31] != 0x00 as U8 ||
+						data[payloadStart + 32] != 0x80 as U8 ||
+						data[payloadStart + 33] != 0x00 as U8 ||
+						data[payloadStart + 34] != 0x00 as U8 ||
+						data[payloadStart + 35] != 0xAA as U8 ||
+						data[payloadStart + 36] != 0x00 as U8 ||
+						data[payloadStart + 37] != 0x38 as U8 ||
+						data[payloadStart + 38] != 0x9B as U8 ||
+						data[payloadStart + 39] != 0x71 as U8 {
 					return .Err(.UnsupportedFormat("unsupported WAVE_FORMAT_EXTENSIBLE subformat GUID"))
 				}
 				formatTag = ReadLeU16(data, payloadStart + 24)
@@ -224,13 +257,17 @@ pub fun InspectWav(data: List[U8]) -> WavInfo ! AudioError {
 		// Unknown chunks (LIST, INFO, JUNK, fact, cue , etc.) are skipped safely.
 
 		pos = payloadEnd
-		if chunkSize & 1 != 0 && pos < riffEnd {
+		if (chunkSize & 1) != 0 && pos < riffEnd {
 			pos += 1
 		}
 	}
 
-	if !hasFmt { return .Err(.InvalidHeader("missing WAV fmt chunk")) }
-	if !hasData { return .Err(.InvalidHeader("missing WAV data chunk")) }
+	if !hasFmt {
+		return .Err(.InvalidHeader("missing WAV fmt chunk"))
+	}
+	if !hasData {
+		return .Err(.InvalidHeader("missing WAV data chunk"))
+	}
 	if channels <= 0 {
 		return .Err(.InvalidHeader("WAV channel count must be positive"))
 	}
@@ -363,15 +400,22 @@ unsafe fun StoreLe32(dst: *U8, v: U32) {
 	// SAFETY: caller guarantees dst has at least 4 writable bytes.
 	unsafe {
 		*(dst + 0) = (v & 0xFFu32) as U8
-		*(dst + 1) = (v >> 8u32 & 0xFFu32) as U8
-		*(dst + 2) = (v >> 16u32 & 0xFFu32) as U8
-		*(dst + 3) = (v >> 24u32 & 0xFFu32) as U8
+		*(dst + 1) = ((v >> 8u32) & 0xFFu32) as U8
+		*(dst + 2) = ((v >> 16u32) & 0xFFu32) as U8
+		*(dst + 3) = ((v >> 24u32) & 0xFFu32) as U8
 	}
 }
 
 // SAFETY: caller must ensure dst has at least 44 writable bytes for the RIFF WAVE header.
 @NoGC
-unsafe fun WriteWavHeaderPtr(dst: *U8, formatTag: I64, channels: I64, sampleRate: I64, bitsPerSample: I64, dataSize: I64) {
+unsafe fun WriteWavHeaderPtr(
+	dst: *U8,
+	formatTag: I64,
+	channels: I64,
+	sampleRate: I64,
+	bitsPerSample: I64,
+	dataSize: I64,
+) {
 	let blockAlign = channels * (bitsPerSample / 8)
 	let riffSize = (36 + dataSize + (dataSize & 1)) as U32
 	// SAFETY: caller guarantees dst has at least 44 writable bytes for the RIFF WAVE header.
@@ -381,10 +425,10 @@ unsafe fun WriteWavHeaderPtr(dst: *U8, formatTag: I64, channels: I64, sampleRate
 		StoreLe32(dst + 8, 0x45564157u32) // "WAVE"
 		StoreLe32(dst + 12, 0x20746D66u32) // "fmt "
 		StoreLe32(dst + 16, 16u32)
-		StoreLe32(dst + 20, (formatTag & 0xFFFF | channels << 16) as U32)
+		StoreLe32(dst + 20, ((formatTag & 0xFFFF) | (channels << 16)) as U32)
 		StoreLe32(dst + 24, sampleRate as U32)
 		StoreLe32(dst + 28, (sampleRate * blockAlign) as U32)
-		StoreLe32(dst + 32, (blockAlign & 0xFFFF | bitsPerSample << 16) as U32)
+		StoreLe32(dst + 32, ((blockAlign & 0xFFFF) | (bitsPerSample << 16)) as U32)
 		StoreLe32(dst + 36, 0x61746164u32) // "data"
 		StoreLe32(dst + 40, dataSize as U32)
 	}
@@ -404,7 +448,9 @@ fun NewWavBuffer(buf: AudioBuffer, formatTag: I64, bitsPerSample: I64, dataSize:
 
 @NoGC
 fun QuantizePcmScaled(s: F64, scale: F64) -> I64 {
-	if s != s { return 0 }
+	if s != s {
+		return 0
+	}
 	let scaled = ClampSample(s) * scale
 	let t = scaled as I64
 	let diff = scaled - t as F64
@@ -434,7 +480,7 @@ unsafe fun EncodeWav16PcmKernel(dst: *U8, src: *F64, n: I64) {
 				raw
 			}
 			*(dst + off) = (q & 0xFF) as U8
-			*(dst + off + 1) = (q >> 8 & 0xFF) as U8
+			*(dst + off + 1) = ((q >> 8) & 0xFF) as U8
 		}
 		i += 1
 		off += 2
@@ -449,7 +495,11 @@ unsafe fun EncodeWav8PcmKernel(dst: *U8, src: *F64, n: I64) {
 		// SAFETY: caller guarantees src covers at least n F64 elements and dst covers at least n bytes.
 		unsafe {
 			let s = *(src + i)
-			let q = if s != s { 128 } else { math.ClampI64(QuantizePcmScaled(s, 128.0) + 128, 0, 255) }
+			let q = if s != s {
+				128
+			} else {
+				math.ClampI64(QuantizePcmScaled(s, 128.0) + 128, 0, 255)
+			}
 			*(dst + i) = q as U8
 		}
 		i += 1
@@ -522,7 +572,7 @@ pub fun EncodeWav24(buf: AudioBuffer) -> List[U8] ! AudioError {
 		PushLeU24(out, q)
 		i += 1
 	}
-	if dataSize & 1 != 0 {
+	if (dataSize & 1) != 0 {
 		out.Push(0 as U8)
 	}
 	.Ok(out)

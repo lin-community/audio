@@ -74,15 +74,19 @@ pub fun WhiteNoise(sampleRate: I64, numFrames: I64, amplitude: F64, seed: U64) -
 	let sr = if sampleRate > 0 { sampleRate } else { 44100 }
 	let n = if numFrames > 0 { numFrames } else { 0 }
 	let samples: List[F64] = []
-	var state = if seed == 0 as U64 { 0x9E3779B97F4A7C15 as U64 } else { seed }
+	var state = if seed == 0 as U64 {
+		0x9E3779B97F4A7C15 as U64
+	} else {
+		seed
+	}
 	var i: I64 = 0
 	for i < n {
-		state = state ^ state >> 12 as U64
-		state = state ^ state << 25 as U64
-		state = state ^ state >> 27 as U64
+		state = state ^ (state >> (12 as U64))
+		state = state ^ (state << (25 as U64))
+		state = state ^ (state >> (27 as U64))
 		let r = state * 0x2545F4914F6CDD1D as U64
 		// Map top 53 bits to [-1.0, 1.0]
-		let u = (r >> 11 as U64) as F64 / 9007199254740992.0
+		let u = (r >> (11 as U64)) as F64 / 9007199254740992.0
 		samples.Push(amplitude * (2.0 * u - 1.0))
 		i += 1
 	}
@@ -130,7 +134,9 @@ pub fun NewAdsr(attackSec: F64, decaySec: F64, sustainLevel: F64, releaseSec: F6
 
 def AdsrEnvelope {
 	fun LevelBeforeRelease(self, tSec: F64) -> F64 {
-		if tSec < 0.0 { return 0.0 }
+		if tSec < 0.0 {
+			return 0.0
+		}
 		if self.attackSec > 0.0 && tSec < self.attackSec {
 			return tSec / self.attackSec
 		}
@@ -145,11 +151,19 @@ def AdsrEnvelope {
 	/// Evaluates the envelope gain at time `tSec` for a note held until `noteDurationSec`.
 
 	pub fun GainAt(self, tSec: F64, noteDurationSec: F64) -> F64 {
-		if tSec < 0.0 { return 0.0 }
-		if tSec < noteDurationSec { return self.LevelBeforeRelease(tSec) }
-		if self.releaseSec <= 0.0 { return 0.0 }
+		if tSec < 0.0 {
+			return 0.0
+		}
+		if tSec < noteDurationSec {
+			return self.LevelBeforeRelease(tSec)
+		}
+		if self.releaseSec <= 0.0 {
+			return 0.0
+		}
 		let relT = tSec - noteDurationSec
-		if relT >= self.releaseSec { return 0.0 }
+		if relT >= self.releaseSec {
+			return 0.0
+		}
 		let startLevel = self.LevelBeforeRelease(noteDurationSec)
 		startLevel * (1.0 - relT / self.releaseSec)
 	}
@@ -356,7 +370,9 @@ def BiquadFilter {
 pub fun Delay(buf: AudioBuffer, delaySec: F64, feedback: F64, wetMix: F64) -> AudioBuffer {
 	let frames = buf.FrameCount()
 	let ch = buf.channels
-	if frames == 0 || ch <= 0 || delaySec <= 0.0 { return buf.Clone() }
+	if frames == 0 || ch <= 0 || delaySec <= 0.0 {
+		return buf.Clone()
+	}
 	var delayFrames = math.Round(delaySec * buf.sampleRate as F64) as I64
 	if delayFrames < 1 {
 		delayFrames = 1
@@ -399,8 +415,12 @@ pub fun Delay(buf: AudioBuffer, delaySec: F64, feedback: F64, wetMix: F64) -> Au
 }
 
 fun Tanh(x: F64) -> F64 {
-	if x > 20.0 { return 1.0 }
-	if x < -20.0 { return -1.0 }
+	if x > 20.0 {
+		return 1.0
+	}
+	if x < -20.0 {
+		return -1.0
+	}
 	let e2x = math.Exp(2.0 * x)
 	(e2x - 1.0) / (e2x + 1.0)
 }
@@ -423,7 +443,9 @@ pub fun Limiter(buf: AudioBuffer, threshold: F64, releaseSec: F64) -> AudioBuffe
 	let thresh = math.Max(1e-6, threshold)
 	let frames = buf.FrameCount()
 	let ch = buf.channels
-	if frames == 0 || ch <= 0 { return buf.Clone() }
+	if frames == 0 || ch <= 0 {
+		return buf.Clone()
+	}
 	let relSamples = math.Max(1.0, releaseSec * buf.sampleRate as F64)
 	let relCoeff = math.Exp(-1.0 / relSamples)
 
