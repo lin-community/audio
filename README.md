@@ -1,15 +1,17 @@
 # audio
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin audio buffer, RIFF WAVE codec, RFC 9639 FLAC lossless codec, RFC 3533 Ogg container, and DSP pipeline for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
-Zero external dependencies, zero FFI (`[pure]`), and cross-target compatible (`native` & `wasm32-wasi`).
+Zero external dependencies, zero FFI (`[pure]`), requires Lin `>= 0.22.0`, and cross-target compatible (`native` & `wasm32-wasi`).
 
 ## Features
 
 - **Core Audio Buffer (`src/buffer.lin`)**:
   - `AudioBuffer` (interleaved `F64` samples in `[-1.0, 1.0]`) and structured `AudioError`.
   - `NewBuffer`, `Silence`, `FrameCount`, `DurationSeconds`, `Peak`, `Rms`, `ToMono`, `ToStereo`, `Trim`, `Concat`, `Mix`, `MixInto` (in-place blending), `ApplyGain`, `Normalize`.
-  - Dynamically sized sample lists are built with direct `Push` loops because `List[T]` currently lacks reserve/bulk-append APIs (`LIN_ISSUES.md` ISSUE-019); `MixInto` and the resamplers avoid per-frame allocations.
+  - Dynamically sized sample lists are built with direct `Push` loops; `MixInto` and the resamplers avoid per-frame allocations.
 - **RIFF WAVE Codec (`src/wav.lin`)**:
   - `InspectWav`, `DecodeWav`, `EncodeWav8`, `EncodeWav16`, `EncodeWav24`, `EncodeWav32`, `EncodeWav32Float`, `EncodeWav64Float`.
   - Supports 8-bit unsigned PCM, 16/24/32-bit signed little-endian PCM, IEEE 754 32-bit and 64-bit float (`formatTag = 3`), and validated `WAVE_FORMAT_EXTENSIBLE` (cbSize fits fmt chunk, non-zero validBits <= container bits, full KSDATAFORMAT_SUBTYPE GUID including Data1 high bytes).
@@ -22,7 +24,7 @@ Zero external dependencies, zero FFI (`[pure]`), and cross-target compatible (`n
   - Exact non-reflected OggS CRC-32 (`0x04C11DB7`) with a race-safe lazily built 256-entry lookup table, `OggPage` encoder/decoder (`EncodeOggPage`, `DecodeOggPageAt`, `DecodeOggPages`) with BOS/EOS/CONTINUED flags, granule positions, segment lacing, and CRC verification.
   - `DecodeOggPages` / `DecodeOggPacketStream` validate single-logical-bitstream serial continuity and RFC 3533 page sequence ordering (increment by one, 32-bit wrap `0xFFFFFFFF -> 0`), rejecting mixed serials, duplicates, gaps, and out-of-order pages.
   - `OggPacketStream` (`NewOggPacketStream`, `DecodeOggPacketStream`) for multi-page packet framing and reassembly (including `>255B` and `>65025B` packets spanning multiple pages) and single-buffer page encoding.
-  - Ogg page header fields are parsed in place from the source byte buffer (no separate header scratch allocation); each decoded `OggPage` owns copies of its segment table and body to preserve the public value API. Byte-range copies use centralized direct indexed loops because std `List[T]` currently lacks reserve/bulk-append APIs (`LIN_ISSUES.md` ISSUE-019); the codec remains pure-Lin with no FFI.
+  - Ogg page header fields are parsed in place from the source byte buffer (no separate header scratch allocation); each decoded `OggPage` owns copies of its segment table and body to preserve the public value API. Byte-range copies use centralized direct indexed loops; the codec remains pure-Lin with no FFI.
 - **DSP Pipeline (`src/dsp.lin`)**:
   - Waveform generators: `Sine`, `Square`, `Sawtooth`, `Triangle`, `WhiteNoise`, `Sweep`.
   - Envelope: `AdsrEnvelope` (`NewAdsr`, `ApplyAdsr`).
@@ -37,7 +39,7 @@ Add `audio` to your `lin.toml`:
 
 ```toml
 [dependencies]
-audio = { pkg = "lin-community/audio", version = "0.1.8" }
+audio = { pkg = "lin-community/audio", version = "0.1.9" }
 ```
 
 ```bash

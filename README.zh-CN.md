@@ -1,8 +1,10 @@
 # audio
 
+[English](README.md) | 简体中文
+
 面向 [Lin](https://github.com/linlang-dev/lin) 编程语言的纯 Lin 音频缓冲区、RIFF WAVE 编解码器、RFC 9639 FLAC 无损编解码器、RFC 3533 Ogg 容器与 DSP 处理管线。
 
-零外部依赖、零 FFI（`[pure]`），兼容多目标（`native` 与 `wasm32-wasi`）。
+零外部依赖、零 FFI（`[pure]`），需要 Lin `>= 0.22.0`，兼容多目标（`native` 与 `wasm32-wasi`）。
 
 ## 功能特性
 
