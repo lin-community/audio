@@ -14,7 +14,21 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 		bitsAvail: 0
 	}
 
-	let pcm: List[I64] = []
+	// Pre-size PCM buffer safely bounded by input size so crafted headers cannot trigger OOM.
+	let maxPrealloc = data.Len() * 4
+	var initCap: I64 = 0
+	if info.totalSamples > 0 && info.channels > 0 {
+		let maxByBudget = FLAC_MAX_DECODED_BYTES / FLAC_PCM_BYTES_PER_SAMPLE
+		if info.totalSamples <= maxByBudget / info.channels {
+			let expected = info.totalSamples * info.channels
+			initCap = if expected < maxPrealloc {
+				expected
+			} else {
+				maxPrealloc
+			}
+		}
+	}
+	let pcm: List[I64] = List[I64].WithCapacity(initCap)
 
 	for br.HasMore() {
 		let frameStartByte = br.LogicalBytePos()
@@ -188,14 +202,32 @@ fun DecodeFlacRawPcm(data: List[U8]) -> struct(FlacStreamInfo, List[I64]) ! Audi
 
 		// Interleave decoded frame samples
 		pcm.Reserve(frameSampleCount)
-		var f: I64 = 0
-		for f < blockSize {
-			var ch: I64 = 0
-			for ch < frameChannels {
-				pcm.Push(chSamples[ch][f])
-				ch += 1
+		if frameChannels == 2 {
+			let c0 = chSamples[0]
+			let c1 = chSamples[1]
+			var f: I64 = 0
+			for f < blockSize {
+				pcm.Push(c0[f])
+				pcm.Push(c1[f])
+				f += 1
 			}
-			f += 1
+		} else if frameChannels == 1 {
+			let c0 = chSamples[0]
+			var f: I64 = 0
+			for f < blockSize {
+				pcm.Push(c0[f])
+				f += 1
+			}
+		} else {
+			var f: I64 = 0
+			for f < blockSize {
+				var ch: I64 = 0
+				for ch < frameChannels {
+					pcm.Push(chSamples[ch][f])
+					ch += 1
+				}
+				f += 1
+			}
 		}
 	}
 
@@ -222,11 +254,11 @@ pub fun DecodeFlac(data: List[U8]) -> AudioBuffer ! AudioError {
 	if pcm.Len() > FLAC_MAX_DECODED_BYTES / FLAC_PCM_BYTES_PER_SAMPLE {
 		return .Err(.CorruptData("FLAC decoded PCM exceeds decoder budget"))
 	}
-	let scale = Pow2F64(info.bitsPerSample - 1)
+	let invScale = 1.0 / Pow2F64(info.bitsPerSample - 1)
 	let samples: List[F64] = List[F64].WithCapacity(pcm.Len())
 	var i: I64 = 0
 	for i < pcm.Len() {
-		samples.Push(pcm[i] as F64 / scale)
+		samples.Push(pcm[i] as F64 * invScale)
 		i += 1
 	}
 	.Ok(AudioBuffer{

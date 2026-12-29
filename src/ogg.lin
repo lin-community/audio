@@ -136,37 +136,62 @@ pub fun OggCrc32(data: List[U8]) -> U32 {
 	OggCrc32Range(data, 0, data.Len(), -1)
 }
 
+@NoGC
+fun OggCrc32FeedRange(crcInit: U32, data: List[U8], start: I64, endExclusive: I64) -> U32 {
+	var crc = crcInit
+	var i = start
+	let limit4 = endExclusive - 3
+	for i < limit4 {
+		let word = ((data[i] as U32) << 24u32) | ((data[i + 1] as U32) << 16u32) |
+			((data[i + 2] as U32) << 8u32) | (data[i + 3] as U32)
+		let x = crc ^ word
+		crc = OGG_CRC32_T3[((x >> 24u32) & 0xFFu32) as I64] ^ OGG_CRC32_T2[((x >> 16u32) & 0xFFu32) as I64] ^ OGG_CRC32_T1[((x >> 8u32) & 0xFFu32) as I64] ^ OGG_CRC32_TABLE[(x & 0xFFu32) as I64]
+		i += 4
+	}
+	for i < endExclusive {
+		let idx = (((crc >> 24u32) ^ (data[i] as U32)) & 0xFFu32) as I64
+		crc = (crc << 8u32) ^ OGG_CRC32_TABLE[idx]
+		i += 1
+	}
+	crc
+}
+
+@NoGC
 fun OggCrc32Range(data: List[U8], start: I64, endExclusive: I64, zeroOffset: I64) -> U32 {
 	if start >= endExclusive {
 		return 0u32
 	}
-	var crc: U32 = 0u32
-	fixed (data, OGG_CRC32_TABLE) {
-		// SAFETY: data and OGG_CRC32_TABLE are pinned; i is bounded by [start, endExclusive) <= data.Len()
-		// and idx is masked to 0..255 matching OGG_CRC32_TABLE length (256).
-		unsafe {
-			let dp = data.AsPtr()
-			let tp = OGG_CRC32_TABLE.AsPtr()
-			var i = start
-			if zeroOffset < 0 {
-				for i < endExclusive {
-					let idx = (((crc >> 24u32) ^ (dp[i] as U32)) as I64) & 0xFF
-					crc = (crc << 8u32) ^ tp[idx]
-					i += 1
-				}
-			} else {
-				for i < endExclusive {
-					let b = if i >= zeroOffset && i < zeroOffset + 4 {
-						0u32
-					} else {
-						dp[i] as U32
-					}
-					let idx = (((crc >> 24u32) ^ b) as I64) & 0xFF
-					crc = (crc << 8u32) ^ tp[idx]
-					i += 1
-				}
-			}
+	if zeroOffset < 0 || zeroOffset + 4 <= start || zeroOffset >= endExclusive {
+		return OggCrc32FeedRange(0u32, data, start, endExclusive)
+	}
+	var crc = OggCrc32FeedRange(0u32, data, start, if zeroOffset < endExclusive {
+		zeroOffset
+	} else {
+		endExclusive
+	})
+	// Feed 4 zero bytes (zero-filled CRC header slot) in one slice-by-4 step
+	let zStart = if zeroOffset > start {
+		zeroOffset
+	} else {
+		start
+	}
+	let zEnd = if zeroOffset + 4 < endExclusive {
+		zeroOffset + 4
+	} else {
+		endExclusive
+	}
+	if zEnd - zStart == 4 {
+		crc = OGG_CRC32_T3[((crc >> 24u32) & 0xFFu32) as I64] ^ OGG_CRC32_T2[((crc >> 16u32) & 0xFFu32) as I64] ^ OGG_CRC32_T1[((crc >> 8u32) & 0xFFu32) as I64] ^ OGG_CRC32_TABLE[(crc & 0xFFu32) as I64]
+	} else {
+		var zi = zStart
+		for zi < zEnd {
+			let idx = ((crc >> 24u32) & 0xFFu32) as I64
+			crc = (crc << 8u32) ^ OGG_CRC32_TABLE[idx]
+			zi += 1
 		}
+	}
+	if zEnd < endExclusive {
+		crc = OggCrc32FeedRange(crc, data, zEnd, endExclusive)
 	}
 	crc
 }

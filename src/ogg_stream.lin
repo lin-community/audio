@@ -82,17 +82,33 @@ pub fun DecodeOggPacketStream(data: List[U8]) -> OggPacketStream ! AudioError {
 
 		var bodyOff: I64 = 0
 		var emittedHere: I64 = 0
+		let segLenTotal = page.segmentTable.Len()
 		var s: I64 = 0
-		for s < page.segmentTable.Len() {
-			let segLen = page.segmentTable[s] as I64
+		for s < segLenTotal {
 			if !inPacket {
 				inPacket = true
 				packetStartedOnBos = page.IsBos() && packets.Len() == 0
 			}
-			AppendOggByteRange(curBuf, page.body, bodyOff, bodyOff + segLen)
-			bodyOff += segLen
+			// Coalesce contiguous 255-byte segments into a single AppendSlice copy
+			let runStart = bodyOff
+			var runBytes: I64 = 0
+			var terminates = false
+			for s < segLenTotal {
+				let segLen = page.segmentTable[s] as I64
+				runBytes += segLen
+				s += 1
+				if segLen < 255 {
+					terminates = true
+					break
+				}
+			}
+			if curBuf.Len() == 0 && runBytes > 0 {
+				curBuf = List[U8].WithCapacity(runBytes)
+			}
+			AppendOggByteRange(curBuf, page.body, runStart, runStart + runBytes)
+			bodyOff += runBytes
 
-			if segLen < 255 {
+			if terminates {
 				emittedHere += 1
 				let isLastOnPage = emittedHere == completedOnPage
 				let pkt = OggPacket{
@@ -111,7 +127,6 @@ pub fun DecodeOggPacketStream(data: List[U8]) -> OggPacketStream ! AudioError {
 				inPacket = false
 				packetStartedOnBos = false
 			}
-			s += 1
 		}
 		pi += 1
 	}
@@ -187,17 +202,33 @@ def OggPacketStream {
 		let nFull = totalLen / 255
 		let rem = totalLen % 255
 
-		// Write full 255-byte lacing segments
-		var fi: I64 = 0
-		for fi < nFull {
+		// Write full 255-byte lacing segments in page-sized contiguous chunks
+		var remFull = nFull
+		for remFull > 0 {
 			if self.pendingSegments.Len() == 255 {
 				self.EmitPendingPage(false)
 				self.pendingContinued = true
 			}
-			self.pendingSegments.Push(255 as U8)
-			AppendOggByteRange(self.pendingBody, payload, off, off + 255)
-			off += 255
-			fi += 1
+			let availSegs = 255 - self.pendingSegments.Len()
+			let takeSegs = if remFull < availSegs {
+				remFull
+			} else {
+				availSegs
+			}
+			let chunkBytes = takeSegs * 255
+			let wantFinalSeg = takeSegs == remFull && takeSegs < availSegs
+			let segCap = takeSegs + (if wantFinalSeg { 1 } else { 0 })
+			let bodyCap = chunkBytes + (if wantFinalSeg { rem } else { 0 })
+			self.pendingSegments.Reserve(segCap)
+			self.pendingBody.Reserve(bodyCap)
+			var si: I64 = 0
+			for si < takeSegs {
+				self.pendingSegments.Push(255 as U8)
+				si += 1
+			}
+			AppendOggByteRange(self.pendingBody, payload, off, off + chunkBytes)
+			off += chunkBytes
+			remFull -= takeSegs
 		}
 
 		// Write terminating segment (< 255, possibly 0)
@@ -233,7 +264,14 @@ def OggPacketStream {
 
 	pub fun Encode(var self) -> List[U8] ! AudioError {
 		self.Flush()
-		let out: List[U8] = []
+		var totalBytes: I64 = 0
+		var pi: I64 = 0
+		for pi < self.pages.Len() {
+			let pg = self.pages[pi]
+			totalBytes += 27 + pg.segmentTable.Len() + pg.body.Len()
+			pi += 1
+		}
+		let out = List[U8].WithCapacity(totalBytes)
 		var i: I64 = 0
 		for i < self.pages.Len() {
 			_ = try AppendOggPageTo(out, self.pages[i])

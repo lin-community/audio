@@ -15,6 +15,8 @@ struct FlacBitReader {
 	bitsAvail: I64
 }
 
+@Inline
+@NoGC
 fun SignExtend(u: U64, bits: I64) -> I64 {
 	if bits <= 0 {
 		return 0
@@ -32,23 +34,28 @@ fun SignExtend(u: U64, bits: I64) -> I64 {
 }
 
 def FlacBitReader {
+	@Inline
 	fun HasMore(self) -> Bool {
 		self.bitsAvail > 0 || self.bytePos < self.data.Len()
 	}
 
 	/// Absolute logical bit position already consumed from `data`.
+	@Inline
 	fun LogicalBitPos(self) -> I64 {
 		self.bytePos * 8 - self.bitsAvail
 	}
 
 	/// Absolute logical byte position; call only when byte-aligned.
+	@Inline
 	fun LogicalBytePos(self) -> I64 {
 		self.LogicalBitPos() / 8
 	}
 
 	/// Top up `bitBuf` toward 64 bits (at most 8 bytes per refill).
+	@Inline
 	fun Refill(var self) {
-		for self.bitsAvail <= 56 && self.bytePos < self.data.Len() {
+		let n = self.data.Len()
+		for self.bitsAvail <= 56 && self.bytePos < n {
 			let shift = 56 - self.bitsAvail
 			self.bitBuf = self.bitBuf | ((self.data[self.bytePos] as U64) << (shift as U64))
 			self.bitsAvail += 8
@@ -56,6 +63,7 @@ def FlacBitReader {
 		}
 	}
 
+	@Inline
 	fun ReadBitsSmall(var self, n: I64) -> U64 ! AudioError {
 		if n == 0 {
 			return .Ok(0 as U64)
@@ -94,6 +102,7 @@ def FlacBitReader {
 		self.ReadBitsSmall(n)
 	}
 
+	@Inline
 	fun ReadSignedBits(var self, n: I64) -> I64 ! AudioError {
 		let u = match self.ReadBits(n) {
 			.Ok(v) => v
@@ -102,6 +111,7 @@ def FlacBitReader {
 		.Ok(SignExtend(u, n))
 	}
 
+	@Inline
 	fun ReadUnary(var self) -> I64 ! AudioError {
 		var count: I64 = 0
 		for true {
@@ -138,6 +148,52 @@ def FlacBitReader {
 		.Ok(count)
 	}
 
+	/// Reads a Rice-coded signed residual with parameter `k` (`0..=30`).
+	@Inline
+	fun ReadRiceSigned(var self, k: I64) -> I64 ! AudioError {
+		if self.bitsAvail < 32 {
+			self.Refill()
+		}
+		if self.bitsAvail > 0 {
+			let lz = bits.LeadingZeros64(self.bitBuf)
+			let total = lz + 1 + k
+			if lz < 63 && total <= self.bitsAvail {
+				let consumeU = lz + 1
+				self.bitBuf = self.bitBuf << (consumeU as U64)
+				self.bitsAvail -= consumeU
+				var r = 0u64
+				if k > 0 {
+					r = self.bitBuf >> ((64 - k) as U64)
+					self.bitBuf = self.bitBuf << (k as U64)
+					self.bitsAvail -= k
+				}
+				let folded = ((lz as U64) << (k as U64)) | r
+				let half = (folded >> 1u64) as I64
+				return .Ok(if (folded & 1u64) == 0u64 {
+					half
+				} else {
+					-half - 1
+				})
+			}
+		}
+		let q = match self.ReadUnary() {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		let r = match self.ReadBitsSmall(k) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		let folded = ((q as U64) << (k as U64)) | r
+		let half = (folded >> 1u64) as I64
+		.Ok(if (folded & 1u64) == 0u64 {
+			half
+		} else {
+			-half - 1
+		})
+	}
+
+	@Inline
 	fun ReadByte(var self) -> U8 ! AudioError {
 		if self.bitsAvail == 0 {
 			if self.bytePos >= self.data.Len() {
@@ -177,37 +233,47 @@ def FlacBitReader {
 
 struct FlacBitWriter {
 	out: List[U8]
-	curByte: I64
-	bitCount: I64
+	// MSB-aligned pending bits (`0 <= bitsUsed < 8` after every operation).
+	bitBuf: U64
+	bitsUsed: I64
 }
 
 fun NewFlacBitWriter() -> FlacBitWriter {
-	FlacBitWriter{ out: []; curByte: 0; bitCount: 0 }
+	FlacBitWriter{ out: []; bitBuf: 0u64; bitsUsed: 0 }
+}
+
+fun NewFlacBitWriterWithCap(cap: I64) -> FlacBitWriter {
+	FlacBitWriter{ out: List[U8].WithCapacity(cap); bitBuf: 0u64; bitsUsed: 0 }
 }
 
 def FlacBitWriter {
+	@Inline
+	fun FlushFullBytes(var self) {
+		for self.bitsUsed >= 8 {
+			self.out.Push((self.bitBuf >> 56u64) as U8)
+			self.bitBuf = self.bitBuf << 8u64
+			self.bitsUsed -= 8
+		}
+	}
+
+	@Inline
 	fun WriteBits(var self, val: U64, n: I64) {
 		if n <= 0 {
 			return
 		}
-		var rem = n
-		for rem > 0 {
-			let space = 8 - self.bitCount
-			let take = if rem < space { rem } else { space }
-			let shift = rem - take
-			let mask = ((1 as U64) << (take as U64)) - 1 as U64
-			let chunk = ((val >> (shift as U64)) & mask) as I64
-			self.curByte = (self.curByte << take) | chunk
-			self.bitCount += take
-			if self.bitCount == 8 {
-				self.out.Push(self.curByte as U8)
-				self.curByte = 0
-				self.bitCount = 0
-			}
-			rem -= take
+		if n > 56 {
+			self.WriteBits(val >> 32u64, n - 32)
+			self.WriteBits(val & 0xFFFFFFFFu64, 32)
+			return
 		}
+		let mask = (1u64 << (n as U64)) - 1u64
+		let shift = 64 - self.bitsUsed - n
+		self.bitBuf = self.bitBuf | ((val & mask) << (shift as U64))
+		self.bitsUsed += n
+		self.FlushFullBytes()
 	}
 
+	@Inline
 	fun WriteSignedBits(var self, val: I64, n: I64) {
 		if n <= 0 {
 			return
@@ -216,24 +282,45 @@ def FlacBitWriter {
 			self.WriteBits(val as U64, 64)
 			return
 		}
-		let mask = ((1 as U64) << (n as U64)) - 1 as U64
+		let mask = (1u64 << (n as U64)) - 1u64
 		self.WriteBits((val as U64) & mask, n)
 	}
 
+	@Inline
 	fun WriteUnary(var self, q: I64) {
 		var rem = q
-		for rem >= 8 {
-			self.WriteBits(0 as U64, 8)
-			rem -= 8
+		for rem >= 56 {
+			self.WriteBits(0u64, 56)
+			rem -= 56
 		}
-		if rem > 0 {
-			self.WriteBits(0 as U64, rem)
-		}
-		self.WriteBits(1 as U64, 1)
+		let total = rem + 1
+		let shift = 64 - self.bitsUsed - total
+		self.bitBuf = self.bitBuf | (1u64 << (shift as U64))
+		self.bitsUsed += total
+		self.FlushFullBytes()
 	}
 
+	/// Emits a Rice-coded symbol (`q` zero bits, terminating `1`, and `k`-bit remainder `r`) in one step when short.
+	@Inline
+	fun WriteRice(var self, q: I64, r: U64, k: I64) {
+		let total = q + 1 + k
+		if total <= 56 {
+			let code = (1u64 << (k as U64)) | r
+			let shift = 64 - self.bitsUsed - total
+			self.bitBuf = self.bitBuf | (code << (shift as U64))
+			self.bitsUsed += total
+			self.FlushFullBytes()
+			return
+		}
+		self.WriteUnary(q)
+		if k > 0 {
+			self.WriteBits(r, k)
+		}
+	}
+
+	@Inline
 	fun WriteByte(var self, b: U8) {
-		if self.bitCount == 0 {
+		if self.bitsUsed == 0 {
 			self.out.Push(b)
 		} else {
 			self.WriteBits(b as U64, 8)
@@ -241,17 +328,15 @@ def FlacBitWriter {
 	}
 
 	fun AlignToByte(var self) {
-		if self.bitCount > 0 {
-			let pad = 8 - self.bitCount
-			self.curByte = self.curByte << pad
-			self.out.Push(self.curByte as U8)
-			self.curByte = 0
-			self.bitCount = 0
+		if self.bitsUsed > 0 {
+			self.out.Push((self.bitBuf >> 56u64) as U8)
+			self.bitBuf = 0u64
+			self.bitsUsed = 0
 		}
 	}
 
 	fun TotalBits(self) -> I64 {
-		self.out.Len() * 8 + self.bitCount
+		self.out.Len() * 8 + self.bitsUsed
 	}
 }
 

@@ -68,7 +68,7 @@ pub fun Silence(sampleRate: I64, channels: I64, frameCount: I64) -> AudioBuffer 
 		return .Err(.InvalidParameter("frameCount must be non-negative"))
 	}
 	let total = frameCount * channels
-	let samples: List[F64] = []
+	let samples = List[F64].WithCapacity(total)
 	var i: I64 = 0
 	for i < total {
 		samples.Push(0.0)
@@ -142,12 +142,8 @@ def AudioBuffer {
 	/// Returns a deep copy of this buffer.
 
 	pub fun Clone(self) -> AudioBuffer {
-		let out: List[F64] = []
-		var i: I64 = 0
-		for i < self.samples.Len() {
-			out.Push(self.samples[i])
-			i += 1
-		}
+		let out = List[F64].WithCapacity(self.samples.Len())
+		out.AppendSlice(self.samples.AsSlice())
 		AudioBuffer{ sampleRate: self.sampleRate; channels: self.channels; samples: out }
 	}
 
@@ -159,7 +155,7 @@ def AudioBuffer {
 		}
 		let frames = self.FrameCount()
 		let invCh = 1.0 / self.channels as F64
-		let out: List[F64] = []
+		let out = List[F64].WithCapacity(frames)
 		var f: I64 = 0
 		for f < frames {
 			let base = f * self.channels
@@ -183,7 +179,7 @@ def AudioBuffer {
 			return self.Clone()
 		}
 		let frames = self.FrameCount()
-		let out: List[F64] = []
+		let out = List[F64].WithCapacity(frames * 2)
 		if self.channels == 1 {
 			var f: I64 = 0
 			for f < frames {
@@ -213,11 +209,9 @@ def AudioBuffer {
 		}
 		let startIdx = startFrame * self.channels
 		let endIdx = endFrame * self.channels
-		let out: List[F64] = []
-		var i = startIdx
-		for i < endIdx {
-			out.Push(self.samples[i])
-			i += 1
+		let out = List[F64].WithCapacity(endIdx - startIdx)
+		if endIdx > startIdx {
+			out.AppendSlice(self.samples[startIdx..endIdx])
 		}
 		.Ok(AudioBuffer{ sampleRate: self.sampleRate; channels: self.channels; samples: out })
 	}
@@ -297,17 +291,9 @@ pub fun Concat(a: AudioBuffer, b: AudioBuffer) -> AudioBuffer ! AudioError {
 	if a.channels != b.channels {
 		return .Err(.BufferMismatch("channel count mismatch: ${a.channels} vs ${b.channels}"))
 	}
-	let out: List[F64] = []
-	var i: I64 = 0
-	for i < a.samples.Len() {
-		out.Push(a.samples[i])
-		i += 1
-	}
-	var j: I64 = 0
-	for j < b.samples.Len() {
-		out.Push(b.samples[j])
-		j += 1
-	}
+	let out = List[F64].WithCapacity(a.samples.Len() + b.samples.Len())
+	out.AppendSlice(a.samples.AsSlice())
+	out.AppendSlice(b.samples.AsSlice())
 	.Ok(AudioBuffer{ sampleRate: a.sampleRate; channels: a.channels; samples: out })
 }
 
@@ -410,24 +396,29 @@ pub fun Mix(a: AudioBuffer, b: AudioBuffer, gainA: F64, gainB: F64) -> AudioBuff
 	}
 	let lenA = a.samples.Len()
 	let lenB = b.samples.Len()
-	let overlap = if lenA < lenB { lenA } else { lenB }
-	let out: List[F64] = []
-	var i: I64 = 0
-	for i < overlap {
-		out.Push(a.samples[i] * gainA + b.samples[i] * gainB)
-		i += 1
+	let maxLen = if lenA > lenB { lenA } else { lenB }
+	if maxLen == 0 {
+		return .Ok(AudioBuffer{ sampleRate: a.sampleRate; channels: a.channels; samples: [] })
 	}
-	if lenA > lenB {
-		var j: I64 = overlap
-		for j < lenA {
-			out.Push(a.samples[j] * gainA)
-			j += 1
-		}
-	} else if lenB > lenA {
-		var j: I64 = overlap
-		for j < lenB {
-			out.Push(b.samples[j] * gainB)
-			j += 1
+	let overlap = if lenA < lenB { lenA } else { lenB }
+	let out = List[F64].WithCapacity(maxLen)
+	fixed (out, a.samples, b.samples) {
+		// SAFETY: out has capacity >= maxLen, a.samples has length lenA, b.samples has length lenB,
+		// overlap = min(lenA, lenB), and all three buffers are pinned by `fixed`.
+		unsafe {
+			let op = out.AsPtr()
+			let ap = a.samples.AsPtr()
+			let bp = b.samples.AsPtr()
+			if lenA > 0 {
+				ApplyGainF64Kernel(op, ap, lenA, gainA)
+			}
+			if overlap > 0 {
+				MixIntoF64Kernel(op, bp, overlap, gainB)
+			}
+			if lenB > lenA {
+				ApplyGainF64Kernel(op + lenA, bp + lenA, lenB - lenA, gainB)
+			}
+			out.SetLen(maxLen)
 		}
 	}
 	.Ok(AudioBuffer{ sampleRate: a.sampleRate; channels: a.channels; samples: out })
@@ -447,11 +438,20 @@ pub fun Normalize(buf: AudioBuffer, targetPeak: F64) -> AudioBuffer {
 // Internal byte / endianness helpers shared across codecs
 // ----------------------------------------------------------------------------
 
+@Inline
 @NoGC
 fun ClampSample(x: F64) -> F64 {
-	math.Clamp(x, -1.0, 1.0)
+	if x < -1.0 {
+		-1.0
+	} else if x > 1.0 {
+		1.0
+	} else {
+		x
+	}
 }
 
+@Inline
+@NoGC
 fun MatchAscii4(data: List[U8], off: I64, a: U8, b: U8, c: U8, d: U8) -> Bool {
 	if off < 0 || off + 4 > data.Len() {
 		return false
@@ -459,6 +459,7 @@ fun MatchAscii4(data: List[U8], off: I64, a: U8, b: U8, c: U8, d: U8) -> Bool {
 	data[off] == a && data[off + 1] == b && data[off + 2] == c && data[off + 3] == d
 }
 
+@Inline
 fun PushAscii4(out: List[U8], a: U8, b: U8, c: U8, d: U8) {
 	out.Push(a)
 	out.Push(b)
@@ -466,20 +467,27 @@ fun PushAscii4(out: List[U8], a: U8, b: U8, c: U8, d: U8) {
 	out.Push(d)
 }
 
+@Inline
+@NoGC
 fun ReadLeU16(buf: List[U8], off: I64) -> I64 {
 	(buf[off] as I64) | ((buf[off + 1] as I64) << 8)
 }
 
+@Inline
+@NoGC
 fun ReadLeI16(buf: List[U8], off: I64) -> I64 {
-	let u = ReadLeU16(buf, off)
-	if u >= 32768 { u - 65536 } else { u }
+	((buf[off] as U16) | ((buf[off + 1] as U16) << 8u16)) as I16 as I64
 }
 
+@Inline
+@NoGC
 fun ReadLeI24(buf: List[U8], off: I64) -> I64 {
 	let u = (buf[off] as I64) | ((buf[off + 1] as I64) << 8) | ((buf[off + 2] as I64) << 16)
 	if u >= 8388608 { u - 16777216 } else { u }
 }
 
+@Inline
+@NoGC
 fun ReadLeU32(buf: List[U8], off: I64) -> U32 {
 	let b0 = buf[off] as U32
 	let b1 = buf[off + 1] as U32
@@ -488,17 +496,22 @@ fun ReadLeU32(buf: List[U8], off: I64) -> U32 {
 	b0 | (b1 << (8 as U32)) | (b2 << (16 as U32)) | (b3 << (24 as U32))
 }
 
+@Inline
+@NoGC
 fun ReadLeI32(buf: List[U8], off: I64) -> I64 {
-	let u = ReadLeU32(buf, off) as I64
-	if u >= 2147483648 { u - 4294967296 } else { u }
+	ReadLeU32(buf, off) as I32 as I64
 }
 
+@Inline
+@NoGC
 fun ReadLeU64(buf: List[U8], off: I64) -> U64 {
 	let lo = ReadLeU32(buf, off) as U64
 	let hi = ReadLeU32(buf, off + 4) as U64
 	lo | (hi << (32 as U64))
 }
 
+@Inline
+@NoGC
 fun ReadLeI64(buf: List[U8], off: I64) -> I64 {
 	ReadLeU64(buf, off) as I64
 }

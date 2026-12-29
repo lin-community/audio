@@ -105,25 +105,90 @@ fun DecodeFlacResidualInto(
 					i += 1
 				}
 			}
+		} else if !pred.isLpc && pred.order == 0 {
+			var i: I64 = 0
+			for i < count {
+				let sv = match br.ReadRiceSigned(riceParam) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				samples.Push(sv)
+				i += 1
+			}
+		} else if !pred.isLpc && pred.order == 1 {
+			var s1 = samples[samples.Len() - 1]
+			var i: I64 = 0
+			for i < count {
+				let sv = match br.ReadRiceSigned(riceParam) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				s1 = s1 + sv
+				samples.Push(s1)
+				i += 1
+			}
+		} else if !pred.isLpc && pred.order == 2 {
+			let l = samples.Len()
+			var s1 = samples[l - 1]
+			var s2 = samples[l - 2]
+			var i: I64 = 0
+			for i < count {
+				let sv = match br.ReadRiceSigned(riceParam) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				let s = 2 * s1 - s2 + sv
+				samples.Push(s)
+				s2 = s1
+				s1 = s
+				i += 1
+			}
+		} else if !pred.isLpc && pred.order == 3 {
+			let l = samples.Len()
+			var s1 = samples[l - 1]
+			var s2 = samples[l - 2]
+			var s3 = samples[l - 3]
+			var i: I64 = 0
+			for i < count {
+				let sv = match br.ReadRiceSigned(riceParam) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				let s = 3 * s1 - 3 * s2 + s3 + sv
+				samples.Push(s)
+				s3 = s2
+				s2 = s1
+				s1 = s
+				i += 1
+			}
+		} else if !pred.isLpc && pred.order == 4 {
+			let l = samples.Len()
+			var s1 = samples[l - 1]
+			var s2 = samples[l - 2]
+			var s3 = samples[l - 3]
+			var s4 = samples[l - 4]
+			var i: I64 = 0
+			for i < count {
+				let sv = match br.ReadRiceSigned(riceParam) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				let s = 4 * s1 - 6 * s2 + 4 * s3 - s4 + sv
+				samples.Push(s)
+				s4 = s3
+				s3 = s2
+				s2 = s1
+				s1 = s
+				i += 1
+			}
 		} else {
 			var i: I64 = 0
 			for i < count {
-				let q = match br.ReadUnary() {
+				let sv = match br.ReadRiceSigned(riceParam) {
 					.Ok(v) => v
 					.Err(e) => return .Err(e)
 				}
-				let r = match br.ReadBits(riceParam) {
-					.Ok(v) => v
-					.Err(e) => return .Err(e)
-				}
-				let folded = ((q as U64) << (riceParam as U64)) | r
-				let half = (folded >> (1 as U64)) as I64
-				let signedVal = if (folded & (1 as U64)) == 0 as U64 {
-					half
-				} else {
-					-half - 1
-				}
-				samples.Push(FlacPredictNext(samples, pred) + signedVal)
+				samples.Push(FlacPredictNext(samples, pred) + sv)
 				i += 1
 			}
 		}
@@ -164,7 +229,7 @@ fun DecodeFlacSubframe(var br: FlacBitReader, blockSize: I64, subBps: I64) -> Li
 		}
 	}
 	let effBps = subBps - wastedBits
-	let samples: List[I64] = []
+	let samples: List[I64] = List[I64].WithCapacity(blockSize)
 
 	if sfType == 0 {
 		// CONSTANT
@@ -244,7 +309,7 @@ fun DecodeFlacSubframe(var br: FlacBitReader, blockSize: I64, subBps: I64) -> Li
 		if qlpShift < 0 {
 			return .Err(.CorruptData("negative FLAC LPC shift ${qlpShift}"))
 		}
-		let coeffs: List[I64] = []
+		let coeffs: List[I64] = List[I64].WithCapacity(order)
 		var c: I64 = 0
 		for c < order {
 			let cv = match br.ReadSignedBits(qlpPrec) {

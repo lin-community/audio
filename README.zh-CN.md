@@ -11,25 +11,24 @@
 - **核心音频缓冲区（`src/buffer.lin`）**：
   - `AudioBuffer`（范围 `[-1.0, 1.0]` 的交错 `F64` 采样）与结构化 `AudioError`。
   - `NewBuffer`、`Silence`、`FrameCount`、`DurationSeconds`、`Peak`、`Rms`、`ToMono`、`ToStereo`、`Trim`、`Concat`、`Mix`、`MixInto`（原地混合）、`ApplyGain`、`Normalize`。
-  - 动态大小采样列表通过直接 `Push` 循环构建（当前 `List[T]` 尚无预留容量/批量追加 API）；`MixInto` 与重采样器避免逐帧分配。
+  - 预分配输出缓冲区，`Mix`、`MixInto` 与 `ApplyGain` 复用 SIMD `F64x2` 增益/混音内核。
 - **RIFF WAVE 编解码器（`src/wav.lin`）**：
   - `InspectWav`、`DecodeWav`、`EncodeWav8`、`EncodeWav16`、`EncodeWav24`、`EncodeWav32`、`EncodeWav32Float`、`EncodeWav64Float`。
   - 支持 8 位无符号 PCM、16/24/32 位有符号小端 PCM、IEEE 754 32 位与 64 位浮点（`formatTag = 3`），以及经过校验的 `WAVE_FORMAT_EXTENSIBLE`（校验 `cbSize` 与 fmt 块匹配、非零 `validBits <= 容器位宽` 以及完整 `KSDATAFORMAT_SUBTYPE` GUID 含 Data1 高字节）。
   - 安全跳过未知块（`LIST`、`INFO`、`JUNK`、`fact` 等），严格执行边界与 RIFF 字对齐校验，与 Python 标准库 `wave` 逐位一致，并显式拒绝不支持的格式标签或位深。
 - **RFC 9639 FLAC 无损编解码器（`src/flac.lin`）**：
-  - 查表驱动的 CRC-8（`0x07`）、CRC-16（`0x8005`）与 RFC 1321 MD5 音频签名（`FlacCrc8`、`FlacCrc16`、`FlacMd5`），采用竞争安全的原子比较交换懒加载缓存表及无阻塞独立构建回退。
-  - **解码器（`InspectFlac`、`DecodeFlac`）**：支持 `fLaC` 魔数、`STREAMINFO` 与元数据块跳过、帧头同步（`0x3FFE`）、UTF-8 编码帧/采样编号、Independent/LeftSide/RightSide/MidSide 声道去相关、全部 4 种字帧类型（`CONSTANT`、`VERBATIM`、0..4 阶 `FIXED`、任意阶量化系数与移位 `LPC`、wasted bits）、`RICE` 与 `RICE2`（含转义分区），以及严格的 CRC-8 / CRC-16 / MD5 校验。使用 64 位 MSB 优先预取位读取器与前导零一元解码，并实时重建 FIXED/LPC 采样而无需临时残差列表。
-  - **编码器（`EncodeFlac`、`EncodeFlacWithOptions`）**：输出符合 RFC 9639 的 FLAC 流，带有效 MD5、`CONSTANT` / `FIXED`（0..4）/ `VERBATIM` 字帧、自适应 `RICE`/`RICE2` 分区编码、立体声去相关（`Auto` / `Independent` / `MidSide` / `LeftSide` / `RightSide`）以及 CRC-8/CRC-16 校验和。
+  - 查表驱动的 CRC-8（`0x07`）、CRC-16（`0x8005`）与流式 RFC 1321 MD5 音频签名（`FlacCrc8`、`FlacCrc16`、`FlacMd5`），采用竞争安全的原子比较交换懒加载缓存表、无阻塞独立构建回退与 `.rodata` MD5 常量表。
+  - **解码器（`InspectFlac`、`DecodeFlac`）**：支持 `fLaC` 魔数、`STREAMINFO` 与元数据块跳过、帧头同步（`0x3FFE`）、UTF-8 编码帧/采样编号、Independent/LeftSide/RightSide/MidSide 声道去相关、全部 4 种字帧类型（`CONSTANT`、`VERBATIM`、0..4 阶 `FIXED`、任意阶量化系数与移位 `LPC`、wasted bits）、`RICE` 与 `RICE2`（含转义分区），以及严格的 CRC-8 / CRC-16 / MD5 校验。使用 64 位 MSB 优先预取位读取器、合并快速 Rice 解码与寄存器递推特化的 FIXED 0..4 阶重建，无需临时残差列表。
+  - **编码器（`EncodeFlac`、`EncodeFlacWithOptions`）**：输出符合 RFC 9639 的 FLAC 流，支持流式 MD5、`CONSTANT` / `FIXED`（0..4）/ `VERBATIM` 字帧、基于 64 位位写入器与复用暂存缓冲的自适应 `RICE`/`RICE2` 分区编码、立体声去相关（`Auto` / `Independent` / `MidSide` / `LeftSide` / `RightSide`）以及 CRC-8/CRC-16 校验和。
 - **RFC 3533 Ogg 容器（`src/ogg.lin`）**：
-  - 精确的非反射 OggS CRC-32（`0x04C11DB7`）及竞争安全懒加载 256 项查找表，`OggPage` 编解码器（`EncodeOggPage`、`DecodeOggPageAt`、`DecodeOggPages`），支持 BOS/EOS/CONTINUED 标志、granule 位置、分段 lacing 与 CRC 校验。
+  - 精确的非反射 OggS CRC-32（`0x04C11DB7`），采用安全 slice-by-4 `.rodata` 查找表（`0 unsafe`）；`OggPage` 编解码器（`EncodeOggPage`、`DecodeOggPageAt`、`DecodeOggPages`）支持 BOS/EOS/CONTINUED 标志、granule 位置、分段 lacing 与 CRC 校验。
   - `DecodeOggPages` / `DecodeOggPacketStream` 校验单逻辑比特流序列号连续性与 RFC 3533 页序号递增（含 32 位回绕 `0xFFFFFFFF -> 0`），拒绝混合序列号、重复、缺失及乱序页。
-  - `OggPacketStream`（`NewOggPacketStream`、`DecodeOggPacketStream`）支持跨多页包封帧与重组（包括超过 255B 与 65025B 的大包）以及单缓冲区页编码。
-  - Ogg 页头字段直接从源字节缓冲区原地解析（无额外头暂存分配）；每个解码得到的 `OggPage` 拥有其分段表与载荷副本以维持值类型 API。字节区间拷贝使用集中的直接索引循环（当前标准库 `List[T]` 尚无预留容量/批量追加 API）；编解码器保持纯 Lin 且无 FFI。
+  - `OggPacketStream`（`NewOggPacketStream`、`DecodeOggPacketStream`）支持跨多页包封帧与重组（包括超过 255B 与 65025B 的大包），通过连续分段合并切片与预分配单缓冲区页编码减少内存分配。
 - **DSP 处理管线（`src/dsp.lin`）**：
   - 波形发生器：`Sine`、`Square`、`Sawtooth`、`Triangle`、`WhiteNoise`、`Sweep`。
   - 包络：`AdsrEnvelope`（`NewAdsr`、`ApplyAdsr`）。
   - Audio EQ Cookbook 双二阶 IIR 滤波器：`LowPass`、`HighPass`、`BandPass`、`Notch`、`PeakingEq`。
-  - 重采样器：`ResampleLinear`（相位累加器）与抗混叠汉宁窗 `ResampleSinc`（可复用逐帧累加器）；有理采样率比例在约简相位数不超过 1024 时使用预计算分相 sinc 核查表，更大分母自动回退为直接逐抽头计算。
+  - 重采样器：SIMD `F64x2` 立体声 `ResampleLinear` 与抗混叠汉宁窗 `ResampleSinc`，采用范围约简 `< 1e-15` 同步 `FastSinCos`、预归一化分相 sinc 核查表（最多 1024 相位）及 SIMD 立体声内点/回退卷积。
   - 频谱分析：基-2 Cooley-Tukey `Fft`、`Ifft`、`MagnitudeSpectrum`、`HannWindow`，共享 4096 点预计算余弦/正弦旋转因子表。
   - 效果与动态处理：`Delay`、`SoftClip`、`Limiter`。
 
@@ -85,11 +84,28 @@ pub fun Main() -> I64 {
 
 ## 基准测试
 
-```bash
-lin bench . --samples 5 --format table
-```
+实测环境：Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench --opt speed --samples 5 --time 300ms .`）：
 
-基准测试覆盖 4096 点 FFT、线性/窗函数 sinc 重采样、48 kHz WAV 16 位立体声编解码、FLAC 立体声编解码、Ogg CRC-32 / 包编解码以及非原地/原地混音（`src/audio_bench_test.lin`）。
+| 基准项 | `0.1.10` | `0.1.11` | 加速比 | 吞吐 | 内存分配（`0.1.11`） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchAudioMix10k` | 155.7 us | **7.5 us** | **20.8×** | 19.79 GB/s | 156.3 KB / 2a |
+| `BenchResampleLinear48kTo44100` | 75.4 us | **10.7 us** | **7.05×** | 6.17 GB/s | 63.4 KB / 2a |
+| `BenchWavDecode16Stereo48k` | 274.3 us | **41.2 us** | **6.66×** | 1.09 GB/s | 187.5 KB / 2a |
+| `BenchResampleSinc44100To32000` | 350.5 us | **138.9 us** | **2.52×** | 484.5 MB/s | 91.0 KB / 16a |
+| `BenchFlacDecodeStereo16` | 255.8 us | **132.5 us** | **1.93×** | 7.4 MB/s | 48.8 KB / 27a |
+| `BenchOggPacketEncode16KiB` | 66.3 us | **36.7 us** | **1.81×** | 425.9 MB/s | 32.7 KB / 11a |
+| `BenchWavEncode16Stereo48k` | 148.8 us | **89.1 us** | **1.67×** | 513.9 MB/s | 47.0 KB / 2a |
+| `BenchOggPacketDecode16KiB` | 59.2 us | **35.8 us** | **1.65×** | 436.9 MB/s | 32.8 KB / 14a |
+| `BenchResampleSinc44100To32001Fallback` | 1.9 ms | **1.2 ms** | **1.58×** | 55.6 MB/s | 50.1 KB / 4a |
+| `BenchFlacEncodeStereo16` | 943.8 us | **606.1 us** | **1.56×** | 6.4 MB/s | 59.4 KB / 29a |
+| `BenchOggCrc32_64KiB` | 161.4 us | **124.3 us** | **1.30×** | 502.9 MB/s | 0 B / 0a |
+| `BenchResampleSinc16kTo8k` | 23.3 us | **18.9 us** | **1.23×** | 828.4 MB/s | 9.2 KB / 16a |
+| `BenchFft4096` | 131.6 us | **122.6 us** | **1.07×** | 509.7 MB/s | 64.1 KB / 4a |
+| `BenchAudioMixInto10k` | 2.9 us | **2.9 us** | **1.00×** | 51.62 GB/s | 0 B / 0a |
+
+```bash
+lin bench --opt speed --samples 5 --time 300ms .
+```
 
 ## 开发命令
 

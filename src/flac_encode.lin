@@ -1,11 +1,13 @@
 //! RFC 9639 FLAC lossless audio encoder.
 
-import core.math
+import core.bits
 
 // ----------------------------------------------------------------------------
 // RFC 9639 FLAC Encoder
 // ----------------------------------------------------------------------------
 
+@Inline
+@NoGC
 fun FoldSignedToRice(v: I64) -> U64 {
 	if v >= 0 {
 		(v as U64) << (1 as U64)
@@ -111,17 +113,23 @@ fun EstimateBestRiceParam(folded: List[U64], start: I64, count: I64, maxParam: I
 			}
 			// Start near floor(log2(mean))
 			let mean = sum / count as U64
-			var guess: I64 = 0
-			var tmp = mean
-			for tmp > 0 as U64 && guess < maxParam {
-				tmp = tmp >> (1 as U64)
-				guess += 1
+			var guess: I64 = if mean > 0u64 {
+				63 - bits.LeadingZeros64(mean)
+			} else {
+				0
+			}
+			if guess > maxParam {
+				guess = maxParam
 			}
 
 			// Check a tight window around guess, plus minimum k that keeps max quotient bounded
 			var minSafeK: I64 = 0
-			for minSafeK < maxParam && (maxVal >> (minSafeK as U64)) > 256 as U64 {
-				minSafeK += 1
+			if maxVal > 256u64 {
+				let shifted = maxVal >> 8u64
+				minSafeK = 64 - bits.LeadingZeros64(shifted)
+				if minSafeK > maxParam {
+					minSafeK = maxParam
+				}
 			}
 			var lo = guess - 2
 			if lo < minSafeK {
@@ -139,9 +147,10 @@ fun EstimateBestRiceParam(folded: List[U64], start: I64, count: I64, maxParam: I
 			var k = lo
 			for k <= hi {
 				var bits: I64 = count * (1 + k)
+				let ks = k as U64
 				var j = start
 				for j < end {
-					bits += (*(fp + j) >> (k as U64)) as I64
+					bits += (*(fp + j) >> ks) as I64
 					j += 1
 				}
 				if bits < bestBits {
@@ -155,7 +164,7 @@ fun EstimateBestRiceParam(folded: List[U64], start: I64, count: I64, maxParam: I
 	.(bestK, bestBits)
 }
 
-fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64) {
+fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64, folded: List[U64]) {
 	let n = samples.Len()
 	// 1. Check CONSTANT
 	var isConst = true
@@ -184,9 +193,9 @@ fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64
 	var bestPo: I64 = 0
 	var bestCodingMethod: I64 = 0
 	var bestParamBits: I64 = 4
-	let bestParams: List[I64] = List[I64].WithCapacity(16)
-	let candParams: List[I64] = List[I64].WithCapacity(16)
-	let folded: List[U64] = List[U64].WithCapacity(n)
+	var bestParams: Array[I64, 16] = Array.Zero()
+	var candParams: Array[I64, 16] = Array.Zero()
+	folded.Reserve(n)
 
 	let maxOrder = if n < 4 { n } else { 4 }
 	var order: I64 = 0
@@ -204,13 +213,12 @@ fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64
 				let baseLen = n / numParts
 				if baseLen >= order {
 					var totalBits: I64 = 8 + order * subBps + 6
-					candParams.Clear()
 					var offset: I64 = 0
 					var p: I64 = 0
 					for p < numParts {
 						let cnt = if p == 0 { baseLen - order } else { baseLen }
 						let est = EstimateBestRiceParam(folded, offset, cnt, maxParam)
-						candParams.Push(est.0)
+						candParams[p] = est.0
 						totalBits += paramBits + est.1
 						offset += cnt
 						p += 1
@@ -222,10 +230,9 @@ fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64
 						bestPo = po
 						bestCodingMethod = codingMethod
 						bestParamBits = paramBits
-						bestParams.Clear()
 						var pi: I64 = 0
-						for pi < candParams.Len() {
-							bestParams.Push(candParams[pi])
+						for pi < numParts {
+							bestParams[pi] = candParams[pi]
 							pi += 1
 						}
 					}
@@ -237,7 +244,9 @@ fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64
 	}
 
 	if bestIsFixed {
-		_ = FillSubframeResiduals(samples, bestOrder, folded)
+		if bestOrder != maxOrder {
+			_ = FillSubframeResiduals(samples, bestOrder, folded)
+		}
 		bw.WriteBits(((8 + bestOrder) << 1) as U64, 8)
 		var w: I64 = 0
 		for w < bestOrder {
@@ -261,10 +270,7 @@ fun WriteBestFlacSubframe(var bw: FlacBitWriter, samples: List[I64], subBps: I64
 				let u = folded[offset + j]
 				let q = (u >> (k as U64)) as I64
 				let r = u & mask
-				bw.WriteUnary(q)
-				if k > 0 {
-					bw.WriteBits(r, k)
-				}
+				bw.WriteRice(q, r, k)
 				j += 1
 			}
 			offset += cnt
@@ -395,11 +401,21 @@ fun SampleSizeCode(bps: I64) -> I64 {
 	0
 }
 
-fun EncodeFlacFrame(chData: List[List[I64]], sampleRate: I64, bps: I64, frameIndex: I64, chAssign: I64) -> List[U8] {
+fun EncodeFlacFrame(
+	chData: List[List[I64]],
+	sampleRate: I64,
+	bps: I64,
+	frameIndex: I64,
+	chAssign: I64,
+	folded: List[U64],
+	midScratch: List[I64],
+	sideScratch: List[I64],
+) -> List[U8] {
 	let channels = chData.Len()
 	let blockSize = chData[0].Len()
 
-	var bw = NewFlacBitWriter()
+	let estCap = 24 + channels * blockSize * ((bps + 7) / 8)
+	var bw = NewFlacBitWriterWithCap(estCap)
 	// Sync (14 bits = 0x3FFE), reserved (0), blockingStrategy (0 = fixed)
 	bw.WriteBits(0xFFF8 as U64, 16)
 
@@ -443,44 +459,48 @@ fun EncodeFlacFrame(chData: List[List[I64]], sampleRate: I64, bps: I64, frameInd
 		// Left / Side
 		let left = chData[0]
 		let right = chData[1]
-		let side: List[I64] = List[I64].WithCapacity(blockSize)
+		sideScratch.Clear()
+		sideScratch.Reserve(blockSize)
 		var i: I64 = 0
 		for i < blockSize {
-			side.Push(left[i] - right[i])
+			sideScratch.Push(left[i] - right[i])
 			i += 1
 		}
-		WriteBestFlacSubframe(var bw, left, bps)
-		WriteBestFlacSubframe(var bw, side, bps + 1)
+		WriteBestFlacSubframe(var bw, left, bps, folded)
+		WriteBestFlacSubframe(var bw, sideScratch, bps + 1, folded)
 	} else if channels == 2 && chAssign == 9 {
 		// Side / Right
 		let left = chData[0]
 		let right = chData[1]
-		let side: List[I64] = List[I64].WithCapacity(blockSize)
+		sideScratch.Clear()
+		sideScratch.Reserve(blockSize)
 		var i: I64 = 0
 		for i < blockSize {
-			side.Push(left[i] - right[i])
+			sideScratch.Push(left[i] - right[i])
 			i += 1
 		}
-		WriteBestFlacSubframe(var bw, side, bps + 1)
-		WriteBestFlacSubframe(var bw, right, bps)
+		WriteBestFlacSubframe(var bw, sideScratch, bps + 1, folded)
+		WriteBestFlacSubframe(var bw, right, bps, folded)
 	} else if channels == 2 && chAssign == 10 {
 		// Mid / Side
 		let left = chData[0]
 		let right = chData[1]
-		let mid: List[I64] = List[I64].WithCapacity(blockSize)
-		let side: List[I64] = List[I64].WithCapacity(blockSize)
+		midScratch.Clear()
+		midScratch.Reserve(blockSize)
+		sideScratch.Clear()
+		sideScratch.Reserve(blockSize)
 		var i: I64 = 0
 		for i < blockSize {
-			mid.Push((left[i] + right[i]) >> 1)
-			side.Push(left[i] - right[i])
+			midScratch.Push((left[i] + right[i]) >> 1)
+			sideScratch.Push(left[i] - right[i])
 			i += 1
 		}
-		WriteBestFlacSubframe(var bw, mid, bps)
-		WriteBestFlacSubframe(var bw, side, bps + 1)
+		WriteBestFlacSubframe(var bw, midScratch, bps, folded)
+		WriteBestFlacSubframe(var bw, sideScratch, bps + 1, folded)
 	} else {
 		var c: I64 = 0
 		for c < channels {
-			WriteBestFlacSubframe(var bw, chData[c], bps)
+			WriteBestFlacSubframe(var bw, chData[c], bps, folded)
 			c += 1
 		}
 	}
@@ -520,9 +540,15 @@ pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List
 	let pcm: List[I64] = List[I64].WithCapacity(buf.samples.Len())
 	var i: I64 = 0
 	for i < buf.samples.Len() {
-		let clamped = ClampSample(buf.samples[i])
-		let q = math.ClampI64(math.Round(clamped * halfScale) as I64, minSample, maxSample)
-		pcm.Push(q)
+		let q = QuantizePcmScaled(buf.samples[i], halfScale)
+		let clampedQ = if q < minSample {
+			minSample
+		} else if q > maxSample {
+			maxSample
+		} else {
+			q
+		}
+		pcm.Push(clampedQ)
 		i += 1
 	}
 
@@ -562,6 +588,24 @@ pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List
 		mi += 1
 	}
 
+	let chData: List[List[I64]] = List[List[I64]].WithCapacity(buf.channels)
+	var ci: I64 = 0
+	for ci < buf.channels {
+		chData.Push(List[I64].WithCapacity(nominalBlockSize))
+		ci += 1
+	}
+	let foldedScratch: List[U64] = List[U64].WithCapacity(nominalBlockSize)
+	let midScratch: List[I64] = List[I64].WithCapacity(if buf.channels == 2 {
+		nominalBlockSize
+	} else {
+		0
+	})
+	let sideScratch: List[I64] = List[I64].WithCapacity(if buf.channels == 2 {
+		nominalBlockSize
+	} else {
+		0
+	})
+
 	var minFrameSize: I64 = 0xFFFFFF
 	var maxFrameSize: I64 = 0
 	var framePos: I64 = 0
@@ -575,42 +619,64 @@ pub fun EncodeFlacWithOptions(buf: AudioBuffer, opts: FlacEncodeOptions) -> List
 			nominalBlockSize
 		}
 
-		let chData: List[List[I64]] = List[List[I64]].WithCapacity(buf.channels)
-		var c: I64 = 0
-		for c < buf.channels {
-			let chBuf: List[I64] = List[I64].WithCapacity(bs)
+		if buf.channels == 2 {
+			let ch0 = chData[0]
+			let ch1 = chData[1]
+			ch0.Clear()
+			ch1.Clear()
+			var base = framePos << 1
 			var f: I64 = 0
 			for f < bs {
-				chBuf.Push(pcm[(framePos + f) * buf.channels + c])
+				ch0.Push(pcm[base])
+				ch1.Push(pcm[base + 1])
+				base += 2
 				f += 1
 			}
-			chData.Push(chBuf)
-			c += 1
+		} else if buf.channels == 1 {
+			let ch0 = chData[0]
+			ch0.Clear()
+			var f: I64 = 0
+			for f < bs {
+				ch0.Push(pcm[framePos + f])
+				f += 1
+			}
+		} else {
+			var c: I64 = 0
+			for c < buf.channels {
+				let chBuf = chData[c]
+				chBuf.Clear()
+				var f: I64 = 0
+				for f < bs {
+					chBuf.Push(pcm[(framePos + f) * buf.channels + c])
+					f += 1
+				}
+				c += 1
+			}
 		}
 
 		var frameBytes: List[U8] = []
 		if buf.channels == 2 {
 			match opts.stereoMode {
 				.Independent => {
-					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 1)
+					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 1, foldedScratch, midScratch, sideScratch)
 				}
 				.LeftSide => {
-					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 8)
+					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 8, foldedScratch, midScratch, sideScratch)
 				}
 				.RightSide => {
-					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 9)
+					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 9, foldedScratch, midScratch, sideScratch)
 				}
 				.MidSide => {
-					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 10)
+					frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, 10, foldedScratch, midScratch, sideScratch)
 				}
 				.Auto => {
-					let ind = EncodeFlacFrame(chData, sr, bps, frameIdx, 1)
-					let ms = EncodeFlacFrame(chData, sr, bps, frameIdx, 10)
+					let ind = EncodeFlacFrame(chData, sr, bps, frameIdx, 1, foldedScratch, midScratch, sideScratch)
+					let ms = EncodeFlacFrame(chData, sr, bps, frameIdx, 10, foldedScratch, midScratch, sideScratch)
 					frameBytes = if ms.Len() < ind.Len() { ms } else { ind }
 				}
 			}
 		} else {
-			frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, buf.channels - 1)
+			frameBytes = EncodeFlacFrame(chData, sr, bps, frameIdx, buf.channels - 1, foldedScratch, midScratch, sideScratch)
 		}
 
 		let flen = frameBytes.Len()

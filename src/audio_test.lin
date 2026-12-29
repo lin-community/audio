@@ -1956,3 +1956,197 @@ fun TestSincResamplerRationalKernelTableAndFallback(t: ^testing.Test) {
 	let d0b = DurationSeconds(src2)
 	t.Assert(d2 > d0b - 0.001 && d2 < d0b + 0.001, "fallback path preserves duration")
 }
+
+@Test
+fun TestOptimizedCodecsAndDspParityEdgeCases(t: ^testing.Test) {
+	// 1. Slice-by-4 OggCrc32Range parity against byte-by-byte reference across lengths 0..19 and zeroOffset alignments.
+	var len: I64 = 0
+	for len <= 19 {
+		let buf: List[U8] = List[U8].WithCapacity(len)
+		var i: I64 = 0
+		for i < len {
+			buf.Push((i * 37 + 13 & 0xFF) as U8)
+			i += 1
+		}
+		var refCrc: U32 = 0u32
+		i = 0
+		for i < len {
+			let idx = (((refCrc >> 24u32) ^ (buf[i] as U32)) & 0xFFu32) as I64
+			refCrc = (refCrc << 8u32) ^ OGG_CRC32_TABLE[idx]
+			i += 1
+		}
+		t.Equal(OggCrc32(buf), refCrc)
+
+		// Verify zeroOffset masking at mod-4 alignments and partial boundary overlaps.
+		var zOff: I64 = -1
+		for zOff <= len {
+			var zRef: U32 = 0u32
+			var k: I64 = 0
+			for k < len {
+				let b = if zOff >= 0 && k >= zOff && k < zOff + 4 {
+					0u32
+				} else {
+					buf[k] as U32
+				}
+				let idx = (((zRef >> 24u32) ^ b) & 0xFFu32) as I64
+				zRef = (zRef << 8u32) ^ OGG_CRC32_TABLE[idx]
+				k += 1
+			}
+			t.Equal(OggCrc32Range(buf, 0, len, zOff), zRef)
+			zOff += 1
+		}
+		len += 1
+	}
+
+	// 2. FastSinCos accuracy across [-50, 50] including quadrant boundaries.
+	var step: I64 = -200
+	for step <= 200 {
+		let x = step as F64 * 0.25
+		let sc = FastSinCos(x)
+		t.Assert(math.Abs(sc.0 - math.Sin(x)) < 1e-13, "FastSinCos sin precision")
+		t.Assert(math.Abs(sc.1 - math.Cos(x)) < 1e-13, "FastSinCos cos precision")
+		step += 1
+	}
+
+	// 3. Mix unequal lengths (both a > b and b > a) and SIMD tail lengths.
+	let shortBuf = AudioBuffer{ sampleRate: 48000; channels: 1; samples: [0.2, -0.4, 0.6] }
+	let longBuf = AudioBuffer{
+		sampleRate: 48000
+		channels: 1
+		samples: [0.5, 0.5, -0.5, 0.25, -0.75, 0.1, 0.9]
+	}
+	let m1 = match Mix(shortBuf, longBuf, 0.5, 0.25) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let m2 = match Mix(longBuf, shortBuf, 0.25, 0.5) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	t.Equal(m1.samples.Len(), 7)
+	t.Equal(m2.samples.Len(), 7)
+	var mi: I64 = 0
+	for mi < 7 {
+		t.Assert(math.Abs(m1.samples[mi] - m2.samples[mi]) < 1e-12, "Mix symmetry on unequal lengths")
+		mi += 1
+	}
+
+	// 4. DecodeWav PCM16 tail lengths (1..7) and 64-bit IEEE float safe ToBits/FromBits round-trip.
+	var nWav: I64 = 1
+	for nWav <= 7 {
+		let s: List[F64] = []
+		var wi: I64 = 0
+		for wi < nWav {
+			s.Push(if wi == 0 {
+				-1.0
+			} else if wi == 1 {
+				0.0
+			} else {
+				(wi as F64 - 3.0) * 0.25
+			})
+			wi += 1
+		}
+		let wbuf = AudioBuffer{ sampleRate: 44100; channels: 1; samples: s }
+		let w16 = match EncodeWav16(wbuf) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.Message())
+				return
+			}
+		}
+		let d16 = match DecodeWav(w16) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.Message())
+				return
+			}
+		}
+		t.Equal(d16.samples.Len(), nWav)
+		t.Assert(math.Abs(d16.samples[0] - -1.0) < 1e-4, "PCM16 min sample exact")
+
+		let w64 = match EncodeWav64Float(wbuf) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.Message())
+				return
+			}
+		}
+		let d64 = match DecodeWav(w64) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.Message())
+				return
+			}
+		}
+		t.Equal(d64.samples.Len(), nWav)
+		var di: I64 = 0
+		for di < nWav {
+			t.Equal(d64.samples[di].ToBits(), s[di].ToBits())
+			di += 1
+		}
+		nWav += 1
+	}
+
+	// 5. Streaming FlacMd5 block boundaries (55, 56, 57, 63, 64, 65, 128) and long-unary Rice codec parity.
+	let md5Empty = FlacMd5([])
+	t.Equal(HexBytes(md5Empty), "d41d8cd98f00b204e9800998ecf8427e")
+	let md5Abc = FlacMd5(BytesFromAscii("abc"))
+	t.Equal(HexBytes(md5Abc), "900150983cd24fb0d6963f7d28e17f72")
+	// 56 bytes ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") triggers 2-block MD5 finalization.
+	let md556 = FlacMd5(BytesFromAscii("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+	t.Equal(HexBytes(md556), "8215ef0796a20bcaaae116d3876c664a")
+	// Verify streaming 16-bit ComputeFlacPcmMd5 matches FlacMd5 over explicit LE byte buffer across 1..67 samples.
+	let pcmLens: Slice[I64] = [1, 27, 28, 29, 31, 32, 33, 64, 67]
+	var li: I64 = 0
+	for li < pcmLens.Len() {
+		let cnt = pcmLens[li]
+		let pcm: List[I64] = []
+		let raw: List[U8] = []
+		var pi: I64 = 0
+		for pi < cnt {
+			let v = pi * 997 % 65536 - 32768
+			pcm.Push(v)
+			PushLeU16(raw, v)
+			pi += 1
+		}
+		t.Assert(EqualMd5(ComputeFlacPcmMd5(pcm, 16), FlacMd5(raw)), "streaming 16-bit PCM MD5 matches byte MD5")
+		li += 1
+	}
+
+	// Verify 64-bit FlacBitWriter.WriteRice / FlacBitReader.ReadRiceSigned parity including q > 56 fallback.
+	var bw = NewFlacBitWriterWithCap(64)
+	let testVals: Slice[I64] = [0, 1, -1, 7, -8, 127, -128, 1023, -2048]
+	let testK: I64 = 3
+	let mask = (1u64 << (testK as U64)) - 1u64
+	var ri: I64 = 0
+	for ri < testVals.Len() {
+		let u = FoldSignedToRice(testVals[ri])
+		bw.WriteRice((u >> (testK as U64)) as I64, u & mask, testK)
+		ri += 1
+	}
+	bw.AlignToByte()
+	var br = FlacBitReader{
+		data: bw.out
+		bytePos: 0
+		bitBuf: 0u64
+		bitsAvail: 0
+	}
+	ri = 0
+	for ri < testVals.Len() {
+		let got = match br.ReadRiceSigned(testK) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.Message())
+				return
+			}
+		}
+		t.Equal(got, testVals[ri])
+		ri += 1
+	}
+}
