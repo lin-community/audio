@@ -48,17 +48,11 @@ pub fun NewOggPacketStream(serialNumber: U32) -> OggPacketStream {
 
 /// Decodes an Ogg byte stream into an `OggPacketStream` ready for packet iteration.
 pub fun DecodeOggPacketStream(data: List[U8]) -> OggPacketStream ! AudioError {
-	let pages = match DecodeOggPages(data) {
-		.Ok(v) => v
-		.Err(e) => return .Err(e)
-	}
+	let pages = try DecodeOggPages(data)
 	if pages.Len() == 0 {
 		return .Ok(NewOggPacketStream(0 as U32))
 	}
-	match ValidateOggPageSequence(pages) {
-		.Ok(_) => {}
-		.Err(e) => return .Err(e)
-	}
+	_ = try ValidateOggPageSequence(pages)
 
 	let serial = pages[0].serialNumber
 	let packets: List[OggPacket] = []
@@ -242,10 +236,7 @@ def OggPacketStream {
 		let out: List[U8] = []
 		var i: I64 = 0
 		for i < self.pages.Len() {
-			match AppendOggPageTo(out, self.pages[i]) {
-				.Ok(_) => {}
-				.Err(e) => return .Err(e)
-			}
+			_ = try AppendOggPageTo(out, self.pages[i])
 			i += 1
 		}
 		.Ok(out)

@@ -259,14 +259,9 @@ fun AppendOggPageTo(out: List[U8], page: OggPage) -> Unit ! AudioError {
 	.Ok(.())
 }
 
-// WORKAROUND(lin): ISSUE-019 — `List[T]` exposes no reserve/preallocation or bulk append
-// API, so dynamic byte copies stay direct indexed loops instead of std.mem.Copy. Keep
-// all Ogg byte-range copies going through this helper so the limitation is centralized.
 fun AppendOggByteRange(dst: List[U8], src: List[U8], start: I64, endExclusive: I64) {
-	var i = start
-	for i < endExclusive {
-		dst.Push(src[i])
-		i += 1
+	if endExclusive > start {
+		dst.AppendSlice(src[start..endExclusive])
 	}
 }
 
@@ -295,7 +290,7 @@ pub fun DecodeOggPageAt(data: List[U8], offset: I64) -> struct(OggPage, I64) ! A
 		return .Err(.UnexpectedEof("Ogg page segment table"))
 	}
 
-	let segTable: List[U8] = []
+	let segTable: List[U8] = List[U8].WithCapacity(numSegments)
 	AppendOggByteRange(segTable, data, segStart, bodyStart)
 	var bodyLen: I64 = 0
 	var s: I64 = 0
@@ -314,7 +309,7 @@ pub fun DecodeOggPageAt(data: List[U8], offset: I64) -> struct(OggPage, I64) ! A
 		return .Err(.ChecksumMismatch("Ogg page CRC-32 mismatch: expected 0x" + HexU32(expectedCrc) + ", got 0x" + HexU32(actualCrc)))
 	}
 
-	let body: List[U8] = []
+	let body: List[U8] = List[U8].WithCapacity(bodyLen)
 	AppendOggByteRange(body, data, bodyStart, pageEnd)
 
 	let page = OggPage{
@@ -369,16 +364,10 @@ pub fun DecodeOggPages(data: List[U8]) -> List[OggPage] ! AudioError {
 	let pages: List[OggPage] = []
 	var pos: I64 = 0
 	for pos < data.Len() {
-		let pair = match DecodeOggPageAt(data, pos) {
-			.Ok(v) => v
-			.Err(e) => return .Err(e)
-		}
+		let pair = try DecodeOggPageAt(data, pos)
 		pages.Push(pair.0)
 		pos = pair.1
 	}
-	match ValidateOggPageSequence(pages) {
-		.Ok(_) => {}
-		.Err(e) => return .Err(e)
-	}
+	_ = try ValidateOggPageSequence(pages)
 	.Ok(pages)
 }

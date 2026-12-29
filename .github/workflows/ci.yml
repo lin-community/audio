@@ -23,6 +23,11 @@ jobs:
         os: [ubuntu-latest, windows-latest]
 
     steps:
+      - name: Disable git autocrlf (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Install Lin (Unix)
@@ -54,6 +59,7 @@ jobs:
         run: lin test --no-cache -v .
 
       - name: Run tests with race detector
+        if: runner.os == 'Linux'
         run: lin test --no-cache --race .
 
   benchmark:
@@ -62,6 +68,11 @@ jobs:
     needs: check
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     steps:
+      - name: Disable git autocrlf (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Install Lin (Unix)

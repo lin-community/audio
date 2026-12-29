@@ -313,13 +313,10 @@ pub fun InspectWav(data: List[U8]) -> WavInfo ! AudioError {
 
 /// Decodes a RIFF WAVE byte stream (PCM 8/16/24/32-bit or IEEE 754 32-bit float) into an `AudioBuffer`.
 pub fun DecodeWav(data: List[U8]) -> AudioBuffer ! AudioError {
-	let info = match InspectWav(data) {
-		.Ok(v) => v
-		.Err(e) => return .Err(e)
-	}
+	let info = try InspectWav(data)
 
 	let totalSamples = info.frameCount * info.channels
-	let samples: List[F64] = []
+	let samples: List[F64] = List[F64].WithCapacity(totalSamples)
 	var off = info.dataOffset
 
 	if info.formatTag == WAV_FORMAT_PCM && info.bitsPerSample == 8 {
