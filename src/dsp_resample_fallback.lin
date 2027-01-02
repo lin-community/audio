@@ -1,0 +1,225 @@
+//! Direct per-tap Hann-windowed sinc resampling fallback kernel for irrational/large-denominator ratios.
+
+import core.math
+import core.simd
+
+// SAFETY: caller must ensure srcPtr covers (lastFrame+1)*ch, outPtr covers dstFrames*ch, and accPtr covers ch F64 elements.
+@NoGC
+unsafe fun ResampleSincFallbackKernel(
+	srcPtr: *F64,
+	outPtr: *F64,
+	accPtr: *F64,
+	lastFrame: I64,
+	ch: I64,
+	hw: I64,
+	dstFrames: I64,
+	ratio: F64,
+	cutoff: F64,
+) {
+	let hwF = hw as F64
+	let invPi = 1.0 / math.PI
+	let piOverHw = math.PI / hwF
+	let piCutoff = math.PI * cutoff
+	let wStep = FastSinCos(piOverHw)
+	let winStepSin = wStep.0
+	let winStepCos = wStep.1
+	let sStep = FastSinCos(piCutoff)
+	let sincStepSin = sStep.0
+	let sincStepCos = sStep.1
+	var center: F64 = 0.0
+	var df: I64 = 0
+	for df < dstFrames {
+		let centerFloor = math.Floor(center) as I64
+		let startIdx = centerFloor - hw + 1
+		let endIdx = centerFloor + hw
+
+		let d0 = center - startIdx as F64
+		let w0 = FastSinCos(piOverHw * d0)
+		var winSin = w0.0
+		var winCos = w0.1
+		let s0 = FastSinCos(piCutoff * d0)
+		var sincSin = s0.0
+		var sincCos = s0.1
+		var d = d0
+		var weightSum = 0.0
+		let isInterior = startIdx >= 0 && endIdx <= lastFrame
+
+		if ch == 2 {
+			var accV = simd.F64x2.Zero()
+			var k = startIdx
+			if isInterior {
+				for k <= endIdx {
+					let win = 0.5 * (1.0 + winCos)
+					let ad = if d < 0.0 { -d } else { d }
+					let sincTerm = if ad * cutoff < 1e-12 {
+						cutoff
+					} else {
+						sincSin * invPi / d
+					}
+					let w = sincTerm * win
+					weightSum += w
+					// SAFETY: isInterior guarantees k in [0, lastFrame] and srcPtr covers (lastFrame+1)*2.
+					unsafe {
+						accV = simd.F64x2.Load(srcPtr + (k << 1)).Fma(simd.F64x2.Splat(w), accV)
+					}
+					let nextWinCos = winCos * winStepCos + winSin * winStepSin
+					let nextWinSin = winSin * winStepCos - winCos * winStepSin
+					winCos = nextWinCos
+					winSin = nextWinSin
+					let nextSincCos = sincCos * sincStepCos + sincSin * sincStepSin
+					let nextSincSin = sincSin * sincStepCos - sincCos * sincStepSin
+					sincCos = nextSincCos
+					sincSin = nextSincSin
+					d -= 1.0
+					k += 1
+				}
+			} else {
+				for k <= endIdx {
+					let win = 0.5 * (1.0 + winCos)
+					let ad = if d < 0.0 { -d } else { d }
+					let sincTerm = if ad * cutoff < 1e-12 {
+						cutoff
+					} else {
+						sincSin * invPi / d
+					}
+					let w = sincTerm * win
+					weightSum += w
+					let clampedK = if k < 0 {
+						0
+					} else if k > lastFrame {
+						lastFrame
+					} else {
+						k
+					}
+					// SAFETY: clampedK in [0, lastFrame] and srcPtr covers (lastFrame+1)*2.
+					unsafe {
+						accV = simd.F64x2.Load(srcPtr + (clampedK << 1)).Fma(simd.F64x2.Splat(w), accV)
+					}
+					let nextWinCos = winCos * winStepCos + winSin * winStepSin
+					let nextWinSin = winSin * winStepCos - winCos * winStepSin
+					winCos = nextWinCos
+					winSin = nextWinSin
+					let nextSincCos = sincCos * sincStepCos + sincSin * sincStepSin
+					let nextSincSin = sincSin * sincStepCos - sincCos * sincStepSin
+					sincCos = nextSincCos
+					sincSin = nextSincSin
+					d -= 1.0
+					k += 1
+				}
+			}
+			let aw = if weightSum < 0.0 {
+				-weightSum
+			} else {
+				weightSum
+			}
+			let invW = if aw > 1e-12 { 1.0 / weightSum } else { 1.0 }
+			// SAFETY: df < dstFrames and outPtr covers dstFrames * 2.
+			unsafe {
+				accV.Mul(simd.F64x2.Splat(invW)).Store(outPtr + (df << 1))
+			}
+		} else if ch == 1 {
+			var acc0 = 0.0
+			var k = startIdx
+			for k <= endIdx {
+				let win = 0.5 * (1.0 + winCos)
+				let ad = if d < 0.0 { -d } else { d }
+				let sincTerm = if ad * cutoff < 1e-12 {
+					cutoff
+				} else {
+					sincSin * invPi / d
+				}
+				let w = sincTerm * win
+				weightSum += w
+				let clampedK = if k < 0 {
+					0
+				} else if k > lastFrame {
+					lastFrame
+				} else {
+					k
+				}
+				// SAFETY: clampedK in [0, lastFrame] and srcPtr covers lastFrame + 1.
+				unsafe {
+					acc0 += *(srcPtr + clampedK) * w
+				}
+				let nextWinCos = winCos * winStepCos + winSin * winStepSin
+				let nextWinSin = winSin * winStepCos - winCos * winStepSin
+				winCos = nextWinCos
+				winSin = nextWinSin
+				let nextSincCos = sincCos * sincStepCos + sincSin * sincStepSin
+				let nextSincSin = sincSin * sincStepCos - sincCos * sincStepSin
+				sincCos = nextSincCos
+				sincSin = nextSincSin
+				d -= 1.0
+				k += 1
+			}
+			let aw = if weightSum < 0.0 {
+				-weightSum
+			} else {
+				weightSum
+			}
+			let invW = if aw > 1e-12 { 1.0 / weightSum } else { 1.0 }
+			// SAFETY: df < dstFrames and outPtr covers dstFrames.
+			unsafe {
+				*(outPtr + df) = acc0 * invW
+			}
+		} else {
+			// SAFETY: accPtr covers ch, srcPtr covers (lastFrame+1)*ch, outPtr covers dstFrames*ch.
+			unsafe {
+				var c: I64 = 0
+				for c < ch {
+					*(accPtr + c) = 0.0
+					c += 1
+				}
+				var k = startIdx
+				for k <= endIdx {
+					let win = 0.5 * (1.0 + winCos)
+					let ad = if d < 0.0 { -d } else { d }
+					let sincTerm = if ad * cutoff < 1e-12 {
+						cutoff
+					} else {
+						sincSin * invPi / d
+					}
+					let w = sincTerm * win
+					weightSum += w
+					let clampedK = if k < 0 {
+						0
+					} else if k > lastFrame {
+						lastFrame
+					} else {
+						k
+					}
+					let base = clampedK * ch
+					var ci: I64 = 0
+					for ci < ch {
+						*(accPtr + ci) = *(accPtr + ci) + *(srcPtr + base + ci) * w
+						ci += 1
+					}
+					let nextWinCos = winCos * winStepCos + winSin * winStepSin
+					let nextWinSin = winSin * winStepCos - winCos * winStepSin
+					winCos = nextWinCos
+					winSin = nextWinSin
+					let nextSincCos = sincCos * sincStepCos + sincSin * sincStepSin
+					let nextSincSin = sincSin * sincStepCos - sincCos * sincStepSin
+					sincCos = nextSincCos
+					sincSin = nextSincSin
+					d -= 1.0
+					k += 1
+				}
+				let aw = if weightSum < 0.0 {
+					-weightSum
+				} else {
+					weightSum
+				}
+				let invW = if aw > 1e-12 { 1.0 / weightSum } else { 1.0 }
+				let outBase = df * ch
+				var ci: I64 = 0
+				for ci < ch {
+					*(outPtr + outBase + ci) = *(accPtr + ci) * invW
+					ci += 1
+				}
+			}
+		}
+		center += ratio
+		df += 1
+	}
+}

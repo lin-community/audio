@@ -1,0 +1,266 @@
+//! Precomputed rational-phase Hann-windowed sinc resampling kernels and SIMD dot products.
+
+import core.math
+import core.simd
+
+/// Machine-precision (`< 1e-15`) simultaneous `(sin(x), cos(x))` via quadrant range reduction to `[-pi/4, pi/4]`.
+@NoGC
+fun FastSinCos(x: F64) -> struct(F64, F64) {
+	// Reduce to quadrant k = round(x / (pi/2)) so r = x - k*(pi/2) in [-pi/4, pi/4].
+	let invHalfPi = 0.636619772367581343075535053490057448
+	let kf = math.Floor(x * invHalfPi + 0.5)
+	let k = kf as I64
+	// Two-part Cody-Waite subtraction for pi/2 to preserve full F64 precision.
+	let r = x - kf * 1.57079632673412561417 - kf * 6.07710050650619224932e-11
+	let r2 = r * r
+	let s = r * (1.0 + r2 * (-0.16666666666666666 + r2 * (0.008333333333333333 + r2 * (-0.0001984126984126984 + r2 * (0.0000027557319223985893 + r2 * (-0.00000002505210838544172 + r2 * 0.00000000016059043836821613))))))
+	let c = 1.0 + r2 * (-0.5 + r2 * (0.041666666666666664 + r2 * (-0.001388888888888889 + r2 * (0.0000248015873015873 + r2 * (-0.00000027557319223985893 + r2 * (0.00000000208767569878681 - r2 * 0.000000000011470745597729725))))))
+	let q = k & 3
+	if q == 0 {
+		.(s, c)
+	} else if q == 1 {
+		.(c, -s)
+	} else if q == 2 {
+		.(-s, -c)
+	} else {
+		.(-c, s)
+	}
+}
+
+// SAFETY: caller must ensure srcPtr and rowPtr are valid for at least taps F64 elements.
+@NoGC
+unsafe fun SincDotMonoInterior(srcPtr: *F64, rowPtr: *F64, taps: I64) -> F64 {
+	var acc0 = simd.F64x2.Zero()
+	var acc1 = simd.F64x2.Zero()
+	var j: I64 = 0
+	for j + 4 <= taps {
+		// SAFETY: caller guarantees srcPtr and rowPtr cover at least taps F64 elements and j + 4 <= taps.
+		unsafe {
+			let s0 = simd.F64x2.Load(srcPtr + j)
+			let w0 = simd.F64x2.Load(rowPtr + j)
+			acc0 = s0.Fma(w0, acc0)
+			let s1 = simd.F64x2.Load(srcPtr + j + 2)
+			let w1 = simd.F64x2.Load(rowPtr + j + 2)
+			acc1 = s1.Fma(w1, acc1)
+		}
+		j += 4
+	}
+	for j + 2 <= taps {
+		// SAFETY: caller guarantees srcPtr and rowPtr cover at least taps F64 elements and j + 2 <= taps.
+		unsafe {
+			let s = simd.F64x2.Load(srcPtr + j)
+			let w = simd.F64x2.Load(rowPtr + j)
+			acc0 = s.Fma(w, acc0)
+		}
+		j += 2
+	}
+	var sum = acc0.Add(acc1).Sum()
+	for j < taps {
+		// SAFETY: caller guarantees j < taps and both pointers cover taps F64 elements.
+		unsafe {
+			sum += *(srcPtr + j) * *(rowPtr + j)
+		}
+		j += 1
+	}
+	sum
+}
+
+// SAFETY: caller must ensure srcPtr covers taps*2 F64 samples, rowPtr covers taps pre-normalized weights, and dstPtr covers 2 F64 outputs.
+@NoGC
+unsafe fun SincDotStereoInterior(srcPtr: *F64, rowPtr: *F64, taps: I64, dstPtr: *F64) {
+	var acc0 = simd.F64x2.Zero()
+	var acc1 = simd.F64x2.Zero()
+	var j: I64 = 0
+	for j + 4 <= taps {
+		// SAFETY: caller guarantees srcPtr covers taps * 2 stereo F64 samples and rowPtr covers taps weights.
+		unsafe {
+			let s0 = simd.F64x2.Load(srcPtr + j * 2)
+			let w0 = simd.F64x2.Splat(*(rowPtr + j))
+			acc0 = s0.Fma(w0, acc0)
+			let s1 = simd.F64x2.Load(srcPtr + j * 2 + 2)
+			let w1 = simd.F64x2.Splat(*(rowPtr + j + 1))
+			acc1 = s1.Fma(w1, acc1)
+			let s2 = simd.F64x2.Load(srcPtr + j * 2 + 4)
+			let w2 = simd.F64x2.Splat(*(rowPtr + j + 2))
+			acc0 = s2.Fma(w2, acc0)
+			let s3 = simd.F64x2.Load(srcPtr + j * 2 + 6)
+			let w3 = simd.F64x2.Splat(*(rowPtr + j + 3))
+			acc1 = s3.Fma(w3, acc1)
+		}
+		j += 4
+	}
+	for j < taps {
+		// SAFETY: caller guarantees srcPtr covers taps * 2 F64 samples and rowPtr covers taps weights.
+		unsafe {
+			let s = simd.F64x2.Load(srcPtr + j * 2)
+			let w = simd.F64x2.Splat(*(rowPtr + j))
+			acc0 = s.Fma(w, acc0)
+		}
+		j += 1
+	}
+	// SAFETY: caller guarantees dstPtr has space for 2 output F64 stereo samples.
+	unsafe {
+		acc0.Add(acc1).Store(dstPtr)
+	}
+}
+
+// SAFETY: caller must ensure kernelPtr covers denRate*taps F64s and the 5 offset/trig pointers cover taps F64s.
+@NoGC
+unsafe fun BuildSincKernelTable(
+	kernelPtr: *F64,
+	offPtr: *F64,
+	winCosPtr: *F64,
+	winSinPtr: *F64,
+	sincCosPtr: *F64,
+	sincSinPtr: *F64,
+	denRate: I64,
+	taps: I64,
+	cutoff: F64,
+	piOverHw: F64,
+	piCutoff: F64,
+) {
+	let invDen = 1.0 / denRate as F64
+	let invPi = 1.0 / math.PI
+	var phaseIdx: I64 = 0
+	for phaseIdx < denRate {
+		let p = phaseIdx as F64 * invDen
+		let wscP = FastSinCos(piOverHw * p)
+		let winSinP = wscP.0
+		let winCosP = wscP.1
+		let sscP = FastSinCos(piCutoff * p)
+		let sincSinP = sscP.0
+		let sincCosP = sscP.1
+		// SAFETY: phaseIdx < denRate and kernelPtr covers denRate * taps F64 elements.
+		let rowPtr = unsafe { kernelPtr + phaseIdx * taps }
+		var weightSum = 0.0
+		var j: I64 = 0
+		if phaseIdx == 0 {
+			for j < taps {
+				// SAFETY: j < taps and all pointers cover taps elements.
+				unsafe {
+					let d = p - *(offPtr + j)
+					let win = 0.5 * (1.0 + (winCosP * *(winCosPtr + j) + winSinP * *(winSinPtr + j)))
+					let ad = if d < 0.0 { -d } else { d }
+					let sincTerm = if ad * cutoff < 1e-12 {
+						cutoff
+					} else {
+						(sincSinP * *(sincCosPtr + j) - sincCosP * *(sincSinPtr + j)) * invPi / d
+					}
+					let w = sincTerm * win
+					*(rowPtr + j) = w
+					weightSum += w
+				}
+				j += 1
+			}
+		} else {
+			for j < taps {
+				// SAFETY: j < taps, phaseIdx > 0 guarantees p in (0, 1) so d = p - integer is non-zero.
+				unsafe {
+					let d = p - *(offPtr + j)
+					let win = 0.5 * (1.0 + (winCosP * *(winCosPtr + j) + winSinP * *(winSinPtr + j)))
+					let sincTerm = (sincSinP * *(sincCosPtr + j) - sincCosP * *(sincSinPtr + j)) * invPi / d
+					let w = sincTerm * win
+					*(rowPtr + j) = w
+					weightSum += w
+				}
+				j += 1
+			}
+		}
+		let aw = if weightSum < 0.0 {
+			-weightSum
+		} else {
+			weightSum
+		}
+		if aw > 1e-12 {
+			let invW = 1.0 / weightSum
+			var nj: I64 = 0
+			for nj < taps {
+				// SAFETY: nj < taps and rowPtr covers taps elements.
+				unsafe {
+					*(rowPtr + nj) = *(rowPtr + nj) * invW
+				}
+				nj += 1
+			}
+		}
+		phaseIdx += 1
+	}
+}
+
+// SAFETY: caller must ensure all pointers cover their respective source, pre-normalized kernel, output, and accumulator buffers for dstFrames.
+@NoGC
+unsafe fun ResampleSincTableKernel(
+	srcPtr: *F64,
+	kernelPtr: *F64,
+	outPtr: *F64,
+	accPtr: *F64,
+	lastFrame: I64,
+	ch: I64,
+	hw: I64,
+	taps: I64,
+	wholeStep: I64,
+	remStep: I64,
+	denRate: I64,
+	dstFrames: I64,
+) {
+	var centerFloor: I64 = 0
+	var phaseRem: I64 = 0
+	var df: I64 = 0
+	for df < dstFrames {
+		let startK = centerFloor - hw + 1
+		let endK = centerFloor + hw
+		// SAFETY: caller guarantees kernelPtr covers denRate * taps.
+		let rowPtr = unsafe { kernelPtr + phaseRem * taps }
+		let outBase = df * ch
+		if startK >= 0 && endK <= lastFrame && ch == 1 {
+			// SAFETY: startK >= 0 and endK <= lastFrame ensure [startK, startK + taps) is in bounds.
+			unsafe {
+				*(outPtr + outBase) = SincDotMonoInterior(srcPtr + startK, rowPtr, taps)
+			}
+		} else if startK >= 0 && endK <= lastFrame && ch == 2 {
+			// SAFETY: startK >= 0 and endK <= lastFrame ensure stereo [startK*2, (startK+taps)*2) is in bounds.
+			unsafe {
+				SincDotStereoInterior(srcPtr + startK * 2, rowPtr, taps, outPtr + outBase)
+			}
+		} else {
+			// SAFETY: caller guarantees accPtr covers ch, srcPtr covers (lastFrame+1)*ch, outPtr covers dstFrames*ch.
+			unsafe {
+				var c: I64 = 0
+				for c < ch {
+					*(accPtr + c) = 0.0
+					c += 1
+				}
+				var j: I64 = 0
+				for j < taps {
+					let k = startK + j
+					let clampedK = if k < 0 {
+						0
+					} else if k > lastFrame {
+						lastFrame
+					} else {
+						k
+					}
+					let w = *(rowPtr + j)
+					let base = clampedK * ch
+					var ci: I64 = 0
+					for ci < ch {
+						*(accPtr + ci) = *(accPtr + ci) + *(srcPtr + base + ci) * w
+						ci += 1
+					}
+					j += 1
+				}
+				var ci: I64 = 0
+				for ci < ch {
+					*(outPtr + outBase + ci) = *(accPtr + ci)
+					ci += 1
+				}
+			}
+		}
+		centerFloor += wholeStep
+		phaseRem += remStep
+		if phaseRem >= denRate {
+			phaseRem -= denRate
+			centerFloor += 1
+		}
+		df += 1
+	}
+}
