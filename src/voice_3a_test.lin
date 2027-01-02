@@ -1,0 +1,264 @@
+//! Unit, signal-quality, fault, DIP plugin, and `--race` tests for Voice 3A (`src/voice_3a.lin`).
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun MakeToneFrame(frameSize: I64, sampleRate: I64, freqHz: F64, amp: F64, offset: I64) -> List[F64] {
+	let out = List[F64].WithCapacity(frameSize)
+	var i: I64 = 0
+	for i < frameSize {
+		let t = (offset + i) as F64 / sampleRate as F64
+		out.Push(amp * math.Sin(math.TAU * freqHz * t))
+		i += 1
+	}
+	out
+}
+
+fun MakeLcgNoiseFrame(frameSize: I64, amp: F64, var seed: U64) -> List[F64] {
+	let out = List[F64].WithCapacity(frameSize)
+	var i: I64 = 0
+	for i < frameSize {
+		seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+		let u = (seed >> 33u64) as F64 / 2147483648.0 - 1.0
+		out.Push(u * amp)
+		i += 1
+	}
+	out
+}
+
+struct MockAecAttenuator {
+	pub factor: F64
+	pub calls: I64
+}
+
+def MockAecAttenuator: AudioProcessor {
+	pub fun ProcessFrame(var self, frame: Slice[F64]) -> Unit ! AudioError {
+		var i: I64 = 0
+		for i < frame.Len() {
+			frame[i] = frame[i] * self.factor
+			i += 1
+		}
+		self.calls += 1
+		.Ok(.())
+	}
+
+	pub fun Reset(var self) {
+		self.calls = 0
+	}
+}
+
+@Test
+fun TestVadDetectorSpeechSilenceAndHangover(t: ^testing.Test) {
+	var cfg = VadConfig.Default()
+	cfg.hangoverFrames = 3
+	var vad = match VadDetector.New(cfg) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("vad init failed: " + e.Message())
+			return
+		}
+	}
+
+	// Quiet noise floor -> not speech.
+	var seed = 42u64
+	let quiet = MakeLcgNoiseFrame(256, 0.002, var seed)
+	let d0 = match vad.ProcessFrame(quiet.AsSlice()) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Fail("quiet frame failed")
+			return
+		}
+	}
+	t.Assert(!d0.isSpeech)
+
+	// Speech-band 440 Hz tone -> triggers speech with full hangover.
+	let voice = MakeToneFrame(256, 16000, 440.0, 0.25, 0)
+	let d1 = match vad.ProcessFrame(voice.AsSlice()) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Fail("voice frame failed")
+			return
+		}
+	}
+	t.Assert(d1.isSpeech && d1.hangoverRemaining == 3)
+
+	// 3 quiet frames keep speech active via hangover; 4th quiet frame drops to silence.
+	var k: I64 = 0
+	for k < 3 {
+		let dk = match vad.ProcessFrame(quiet.AsSlice()) {
+			.Ok(d) => d
+			.Err(_) => {
+				t.Fail("hangover frame failed")
+				return
+			}
+		}
+		t.Assert(dk.isSpeech)
+		k += 1
+	}
+	let dEnd = match vad.ProcessFrame(quiet.AsSlice()) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Fail("post-hangover frame failed")
+			return
+		}
+	}
+	t.Assert(!dEnd.isSpeech)
+	vad.Reset()
+	t.Assert(!vad.IsSpeech())
+}
+
+@Test
+fun TestSpectralAnsNoiseReductionAndSpeechPreservation(t: ^testing.Test) {
+	var ans = match SpectralAns.New(AnsConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("ans init failed: " + e.Message())
+			return
+		}
+	}
+
+	// Train noise profile on 6 stationary noise frames.
+	var seed = 99u64
+	var i: I64 = 0
+	for i < 6 {
+		let nf = MakeLcgNoiseFrame(256, 0.08, var seed)
+		t.Assert(ans.ProcessFrameWithVad(nf.AsSlice(), false).IsOk())
+		i += 1
+	}
+
+	// Evaluate pure noise suppression: output RMS must drop significantly below input RMS.
+	let testNoise = MakeLcgNoiseFrame(256, 0.08, var seed)
+	let noiseInRms = ComputeFrameRms(testNoise.AsSlice())
+	t.Assert(ans.ProcessFrameWithVad(testNoise.AsSlice(), false).IsOk())
+	let noiseOutRms = ComputeFrameRms(testNoise.AsSlice())
+	t.Assert(noiseOutRms < noiseInRms * 0.5)
+
+	// Evaluate speech + noise frame: strong speech tone stays clearly preserved above suppressed noise.
+	let speech = MakeToneFrame(256, 16000, 600.0, 0.45, 0)
+	let nAdd = MakeLcgNoiseFrame(256, 0.04, var seed)
+	var j: I64 = 0
+	for j < 256 {
+		speech[j] = speech[j] + nAdd[j]
+		j += 1
+	}
+	t.Assert(ans.ProcessFrameWithVad(speech.AsSlice(), true).IsOk())
+	let speechOutRms = ComputeFrameRms(speech.AsSlice())
+	t.Assert(speechOutRms > noiseOutRms * 3.0)
+}
+
+@Test
+fun TestAutoGainControlBoostsQuietAndLimitsLoud(t: ^testing.Test) {
+	var agc = match AutoGainControl.New(AgcConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("agc init failed: " + e.Message())
+			return
+		}
+	}
+
+	// Feed quiet speech frames -> gain smoothly ramps above 1.0 toward targetRms.
+	var f: I64 = 0
+	for f < 25 {
+		let quietVoice = MakeToneFrame(256, 16000, 350.0, 0.04, f * 256)
+		t.Assert(agc.ProcessFrameWithSpeech(quietVoice.AsSlice(), true).IsOk())
+		f += 1
+	}
+	t.Assert(agc.CurrentGain() > 2.0)
+
+	// Feed loud speech frames -> gain rapidly attacks down and samples stay <= limiterCeiling.
+	let loud = MakeToneFrame(256, 16000, 350.0, 0.9, 0)
+	t.Assert(agc.ProcessFrameWithSpeech(loud.AsSlice(), true).IsOk())
+	var peak = 0.0
+	var i: I64 = 0
+	for i < loud.Len() {
+		let a = if loud[i] < 0.0 { -loud[i] } else { loud[i] }
+		if a > peak {
+			peak = a
+		}
+		i += 1
+	}
+	t.Assert(peak <= agc.config.limiterCeiling + 1e-9)
+}
+
+@Test
+fun TestVoice3aPipelineDipHookValidationAndBuffer(t: ^testing.Test) {
+	// Invalid configs fail closed.
+	var badCfg = Voice3aConfig.Default()
+	badCfg.frameSize = 200
+	t.Assert(Voice3aPipeline.New(badCfg).IsErr())
+
+	var pipe = match Voice3aPipeline.New(Voice3aConfig.Default()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("pipeline init failed: " + e.Message())
+			return
+		}
+	}
+	// Wrong frame length fails closed.
+	let shortFrame = MakeToneFrame(128, 16000, 440.0, 0.2, 0)
+	t.Assert(pipe.ProcessFrame(shortFrame.AsSlice()).IsErr())
+
+	// Optional AEC pre-processor DIP hook executes before VAD/ANS/AGC.
+	var mockAec = MockAecAttenuator{ factor: 0.5; calls: 0 }
+	let frame = MakeToneFrame(256, 16000, 440.0, 0.3, 0)
+	let st = match pipe.ProcessFrameWithPre[MockAecAttenuator](frame.AsSlice(), var mockAec) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("pre-hook failed: " + e.Message())
+			return
+		}
+	}
+	t.Assert(mockAec.calls == 1 && st.vad.isSpeech && st.outputRms > 0.0)
+
+	// ProcessBuffer handles non-multiple-of-frameSize mono AudioBuffer cleanly and rejects stereo.
+	let mono = Sine(440.0, 16000, 600, 0.25)
+	let processed = match pipe.ProcessBuffer(mono) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("process buffer failed: " + e.Message())
+			return
+		}
+	}
+	t.Assert(processed.FrameCount() == 600 && processed.channels == 1)
+
+	let stereo = ToStereo(mono)
+	t.Assert(pipe.ProcessBuffer(stereo).IsErr())
+}
+
+@Test
+fun TestVoice3aConcurrentRace(t: ^testing.Test) {
+	let t1 = spawn {
+		var p = match Voice3aPipeline.New(Voice3aConfig.Default()) {
+			.Ok(x) => x
+			.Err(_) => return false
+		}
+		var i: I64 = 0
+		for i < 20 {
+			let f = MakeToneFrame(256, 16000, 440.0, 0.2, i * 256)
+			if p.ProcessFrame(f.AsSlice()).IsErr() {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+	let t2 = spawn {
+		var p = match Voice3aPipeline.New(Voice3aConfig.Default()) {
+			.Ok(x) => x
+			.Err(_) => return false
+		}
+		var seed = 1234u64
+		var i: I64 = 0
+		for i < 20 {
+			let f = MakeLcgNoiseFrame(256, 0.05, var seed)
+			if p.ProcessFrame(f.AsSlice()).IsErr() {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+	t.Assert(t1.Join())
+	t.Assert(t2.Join())
+}

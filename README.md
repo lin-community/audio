@@ -31,6 +31,12 @@ Zero external dependencies, zero FFI (`[pure]`), requires Lin `>= 0.22.0`, and c
   - Resamplers: SIMD `F64x2` stereo `ResampleLinear` and anti-aliased Hann-windowed `ResampleSinc` with range-reduced `< 1e-15` simultaneous `FastSinCos`, pre-normalized per-phase kernel tables (up to 1024 reduced phases), and SIMD stereo interior/fallback convolution.
   - Spectral analysis: radix-2 Cooley-Tukey `Fft`, `Ifft`, `MagnitudeSpectrum`, `HannWindow`, sharing a 4096-point precomputed cosine/sine twiddle table.
   - Effects & dynamics: `Delay`, `SoftClip`, `Limiter`.
+- **Real-Time Voice 3A Pre-Processing (`src/voice_3a.lin`, `src/voice_3a_pipeline.lin`)**:
+  - `AudioProcessor` DIP trait (`ProcessFrame`, `Reset`) and `PassthroughProcessor` — cleanly decouples optional loudspeaker acoustic echo cancellation (AEC) or custom DSP plugins from the pure-Lin core.
+  - `VadDetector` (`VadConfig`, `VadDecision`): energy + zero-crossing-rate (ZCR) + adaptive noise floor + hangover smoothing (`0 B / 0 allocs`).
+  - `SpectralAns` (`AnsConfig`): radix-2 FFT spectral-subtraction acoustic noise suppressor with reusable scratch buffers (`0 B / 0 allocs`).
+  - `AutoGainControl` (`Agc`, `AgcConfig`): smooth attack/release envelope follower with noise gating and ceiling limiter (`0 B / 0 allocs`).
+  - `Voice3aPipeline` (`Voice3aConfig`, `Voice3aFrameStats`): unified `VAD -> ANS -> AGC` hot path (`ProcessFrameStats`, `ProcessFrame`, `ProcessBuffer`) plus `ProcessFrameWithPre` DIP hook for optional external loudspeaker AEC plugins.
 
 ## Installation
 
@@ -38,7 +44,7 @@ Add `audio` to your `lin.toml`:
 
 ```toml
 [dependencies]
-audio = { pkg = "lin-community/audio", version = "0.1.13" }
+audio = { pkg = "lin-community/audio", version = "0.2.0" }
 ```
 
 ```bash
@@ -106,6 +112,16 @@ Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0`, `audio 0.1.13`, `lin b
 | `BenchResampleSinc44100To32000` | **144.9 us** | 464.5 MB/s | 91.0 KB / 16a |
 | `BenchFlacEncodeStereo16` | **609.5 us** | 6.4 MB/s | 59.4 KB / 29a |
 | `BenchResampleSinc44100To32001Fallback` | **1.3 ms** | 52.7 MB/s | 50.1 KB / 4a |
+
+Voice 3A benchmarks (`audio 0.2.0`, `aarch64-macos`, `Lin 0.22.0`, `--opt speed --time 100ms --samples 3`):
+
+| Benchmark | Median (`0.2.0`) | Throughput | Alloc (`0.2.0`) |
+| --- | ---: | ---: | ---: |
+| `BenchVadDetector256` | **401.6 ns** | 4.75 GB/s | **0 B / 0a** |
+| `BenchVoice3aPipeline256` | **23.3 us** | 83.9 MB/s | **0 B / 0a** |
+| `BenchSpectralAns256` | **23.7 us** | 82.5 MB/s | **0 B / 0a** |
+
+> **AEC Scope Disclosure**: `audio 0.2.0` ships 100% pure-Lin `VAD`, FFT spectral-subtraction `ANS`, and smooth `AGC` with zero FFI. Full loudspeaker-to-microphone Acoustic Echo Cancellation (AEC) is intentionally optional and plugs in via the `AudioProcessor` DIP trait (`Voice3aPipeline.ProcessFrameWithPre`).
 
 ```bash
 lin bench --opt speed --time 100ms --samples 3 .

@@ -1,0 +1,267 @@
+//! Smooth `AutoGainControl` (`Agc`) and unified `Voice3aPipeline` (VAD + ANS + AGC + DIP pre-hook).
+
+// ----------------------------------------------------------------------------
+// Smooth Automatic Gain Control (AGC)
+// ----------------------------------------------------------------------------
+
+/// Configuration for `AutoGainControl` (`Agc`).
+pub struct AgcConfig {
+	pub targetRms: F64 = 0.18
+	pub minGain: F64 = 0.25
+	pub maxGain: F64 = 8.0
+	pub attackAlpha: F64 = 0.25
+	pub releaseAlpha: F64 = 0.06
+	pub limiterCeiling: F64 = 0.95
+	pub noiseGateRms: F64 = 0.004
+}
+
+def AgcConfig {
+	/// Returns default smooth speech AGC settings.
+	pub fun Default() -> AgcConfig {
+		AgcConfig{}
+	}
+
+	/// Validates `AgcConfig` invariants.
+	pub fun Validate(self) -> Unit ! AudioError {
+		if self.targetRms <= 0.0 || self.targetRms > 1.0 {
+			return .Err(.InvalidParameter("AGC targetRms must be in (0, 1]"))
+		}
+		if self.minGain <= 0.0 || self.maxGain < self.minGain {
+			return .Err(.InvalidParameter("AGC gain bounds must satisfy 0 < minGain <= maxGain"))
+		}
+		if self.attackAlpha <= 0.0 || self.attackAlpha > 1.0 || self.releaseAlpha <= 0.0 || self.releaseAlpha > 1.0 {
+			return .Err(.InvalidParameter("AGC attackAlpha and releaseAlpha must be in (0, 1]"))
+		}
+		if self.limiterCeiling <= 0.0 || self.limiterCeiling > 1.0 {
+			return .Err(.InvalidParameter("AGC limiterCeiling must be in (0, 1]"))
+		}
+		if self.noiseGateRms < 0.0 {
+			return .Err(.InvalidParameter("AGC noiseGateRms cannot be negative"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Smooth attack/release Automatic Gain Control (`Agc`) with noise gating and soft ceiling protection.
+pub struct AutoGainControl {
+	pub config: AgcConfig
+	currentGain: F64
+}
+
+/// Type alias matching short `Agc` naming convention.
+pub alias Agc = AutoGainControl
+
+def AutoGainControl {
+	/// Constructs a validated `AutoGainControl` starting at unity gain (`1.0`).
+	pub fun New(cfg: AgcConfig) -> AutoGainControl ! AudioError {
+		try cfg.Validate()
+		.Ok(AutoGainControl{ config: cfg; currentGain: 1.0 })
+	}
+
+	/// Returns the smoothed linear gain currently applied by this AGC.
+	@NoGC
+	pub fun CurrentGain(self) -> F64 {
+		self.currentGain
+	}
+
+	/// Applies smooth gain control in place, holding gain steady during non-speech/silence (`0 B / 0 allocs`).
+	pub fun ProcessFrameWithSpeech(var self, frame: Slice[F64], isSpeech: Bool) -> Unit ! AudioError {
+		let n = frame.Len()
+		if n == 0 {
+			return .Err(.InvalidParameter("AGC frame must be non-empty"))
+		}
+		let rms = ComputeFrameRms(frame)
+		let startGain = self.currentGain
+		if isSpeech && rms >= self.config.noiseGateRms {
+			let desired = ClampF64(self.config.targetRms / rms, self.config.minGain, self.config.maxGain)
+			let alpha = if desired < self.currentGain {
+				self.config.attackAlpha
+			} else {
+				self.config.releaseAlpha
+			}
+			self.currentGain = (1.0 - alpha) * self.currentGain + alpha * desired
+		}
+		let endGain = self.currentGain
+		let ceil = self.config.limiterCeiling
+		let invN = 1.0 / n as F64
+		var i: I64 = 0
+		for i < n {
+			let g = startGain + (endGain - startGain) * (i as F64 * invN)
+			var y = frame[i] * g
+			if y > ceil {
+				y = ceil
+			} else if y < -ceil {
+				y = -ceil
+			}
+			frame[i] = y
+			i += 1
+		}
+		.Ok(.())
+	}
+}
+
+def AutoGainControl: AudioProcessor {
+	pub fun ProcessFrame(var self, frame: Slice[F64]) -> Unit ! AudioError {
+		self.ProcessFrameWithSpeech(frame, true)
+	}
+
+	pub fun Reset(var self) {
+		self.currentGain = 1.0
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Unified Voice 3A Pipeline (VAD + ANS + AGC + Optional Pre-Processor DIP Hook)
+// ----------------------------------------------------------------------------
+
+/// Configuration for `Voice3aPipeline`.
+pub struct Voice3aConfig {
+	pub sampleRate: I64 = 16000
+	pub frameSize: I64 = 256
+	pub enableAns: Bool = true
+	pub enableAgc: Bool = true
+	pub vad: VadConfig = VadConfig.Default()
+	pub ans: AnsConfig = AnsConfig.Default()
+	pub agc: AgcConfig = AgcConfig.Default()
+}
+
+def Voice3aConfig {
+	/// Returns default 16 kHz / 256-sample (16 ms) real-time voice 3A configuration.
+	pub fun Default() -> Voice3aConfig {
+		Voice3aConfig{}
+	}
+
+	/// Validates top-level and sub-stage 3A configuration invariants.
+	pub fun Validate(self) -> Unit ! AudioError {
+		if self.sampleRate <= 0 {
+			return .Err(.InvalidParameter("Voice3a sampleRate must be positive"))
+		}
+		if self.ans.frameSize != self.frameSize {
+			return .Err(.InvalidParameter("Voice3a frameSize must match ans.frameSize"))
+		}
+		try self.vad.Validate()
+		try self.ans.Validate()
+		try self.agc.Validate()
+		.Ok(.())
+	}
+}
+
+/// Per-frame telemetry emitted by `Voice3aPipeline`.
+pub struct Voice3aFrameStats {
+	pub vad: VadDecision
+	pub agcGain: F64
+	pub inputRms: F64
+	pub outputRms: F64
+}
+
+/// Real-time voice 3A pre-processing pipeline combining `VadDetector`, `SpectralAns`,
+/// and `AutoGainControl` with reusable scratch buffers and an `AudioProcessor` DIP hook.
+pub struct Voice3aPipeline {
+	pub config: Voice3aConfig
+	pub vad: VadDetector
+	pub ans: SpectralAns
+	pub agc: AutoGainControl
+	scratchFrame: List[F64]
+}
+
+def Voice3aPipeline {
+	/// Creates a validated `Voice3aPipeline` with preallocated reusable scratch storage.
+	pub fun New(cfg: Voice3aConfig) -> Voice3aPipeline ! AudioError {
+		try cfg.Validate()
+		let vad = try VadDetector.New(cfg.vad)
+		let ans = try SpectralAns.New(cfg.ans)
+		let agc = try AutoGainControl.New(cfg.agc)
+		let scratch = List[F64].WithCapacity(cfg.frameSize)
+		var i: I64 = 0
+		for i < cfg.frameSize {
+			scratch.Push(0.0)
+			i += 1
+		}
+		.Ok(Voice3aPipeline{
+			config: cfg
+			vad: vad
+			ans: ans
+			agc: agc
+			scratchFrame: scratch
+		})
+	}
+
+	/// Processes a single mono frame in place (`VAD -> ANS -> AGC`, `0 B / 0 allocs`),
+	/// returning per-frame VAD and RMS telemetry.
+	pub fun ProcessFrameStats(var self, frame: Slice[F64]) -> Voice3aFrameStats ! AudioError {
+		if frame.Len() != self.config.frameSize {
+			return .Err(.BufferMismatch("Voice3aPipeline frame length must equal frameSize"))
+		}
+		let inRms = ComputeFrameRms(frame)
+		let vadDec = try self.vad.ProcessFrame(frame)
+		if self.config.enableAns {
+			try self.ans.ProcessFrameWithVad(frame, vadDec.isSpeech)
+		}
+		if self.config.enableAgc {
+			try self.agc.ProcessFrameWithSpeech(frame, vadDec.isSpeech)
+		}
+		let outRms = ComputeFrameRms(frame)
+		.Ok(Voice3aFrameStats{
+			vad: vadDec
+			agcGain: self.agc.CurrentGain()
+			inputRms: inRms
+			outputRms: outRms
+		})
+	}
+
+	/// Processes a mono frame running an external `AudioProcessor` pre-stage (e.g. optional
+	/// loudspeaker AEC plugin) immediately before `VAD -> ANS -> AGC`.
+	pub fun ProcessFrameWithPre[P](
+		var self,
+		frame: Slice[F64],
+		var pre: P,
+	) -> Voice3aFrameStats ! AudioError where P: AudioProcessor {
+		try pre.ProcessFrame(frame)
+		self.ProcessFrameStats(frame)
+	}
+
+	/// Processes a mono `AudioBuffer` frame-by-frame using the pipeline's reusable `scratchFrame`.
+	pub fun ProcessBuffer(var self, buf: AudioBuffer) -> AudioBuffer ! AudioError {
+		if buf.channels != 1 {
+			return .Err(.InvalidParameter("Voice3aPipeline.ProcessBuffer requires mono (channels == 1) audio"))
+		}
+		let total = buf.samples.Len()
+		let fsz = self.config.frameSize
+		let out = List[F64].WithCapacity(total)
+		var off: I64 = 0
+		for off < total {
+			let remain = total - off
+			let copyLen = if remain < fsz { remain } else { fsz }
+			var i: I64 = 0
+			for i < copyLen {
+				self.scratchFrame[i] = buf.samples[off + i]
+				i += 1
+			}
+			for i < fsz {
+				self.scratchFrame[i] = 0.0
+				i += 1
+			}
+			_ = try self.ProcessFrameStats(self.scratchFrame.AsSlice())
+			var j: I64 = 0
+			for j < copyLen {
+				out.Push(self.scratchFrame[j])
+				j += 1
+			}
+			off += copyLen
+		}
+		.Ok(AudioBuffer{ sampleRate: buf.sampleRate; channels: 1; samples: out })
+	}
+}
+
+def Voice3aPipeline: AudioProcessor {
+	pub fun ProcessFrame(var self, frame: Slice[F64]) -> Unit ! AudioError {
+		_ = try self.ProcessFrameStats(frame)
+		.Ok(.())
+	}
+
+	pub fun Reset(var self) {
+		self.vad.Reset()
+		self.ans.Reset()
+		self.agc.Reset()
+	}
+}

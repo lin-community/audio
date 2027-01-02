@@ -31,6 +31,12 @@
   - 重采样器：SIMD `F64x2` 立体声 `ResampleLinear` 与抗混叠汉宁窗 `ResampleSinc`，采用范围约简 `< 1e-15` 同步 `FastSinCos`、预归一化分相 sinc 核查表（最多 1024 相位）及 SIMD 立体声内点/回退卷积。
   - 频谱分析：基-2 Cooley-Tukey `Fft`、`Ifft`、`MagnitudeSpectrum`、`HannWindow`，共享 4096 点预计算余弦/正弦旋转因子表。
   - 效果与动态处理：`Delay`、`SoftClip`、`Limiter`。
+- **实时语音 3A 预处理管线（`src/voice_3a.lin`、`src/voice_3a_pipeline.lin`）**：
+  - `AudioProcessor` 依赖倒置契约（`ProcessFrame`、`Reset`）与 `PassthroughProcessor`：为可选扬声器回声消除（AEC）或自定义 DSP 插件提供无 FFI 耦合的扩展点。
+  - `VadDetector`（`VadConfig`、`VadDecision`）：能量 + 过零率（ZCR）+ 自适应底噪 + 尾音保持（hangover）实时语音活动检测（`0 B / 0 allocs`）。
+  - `SpectralAns`（`AnsConfig`）：基于可复用暂存缓冲的基-2 FFT 谱减法降噪器（`0 B / 0 allocs`）。
+  - `AutoGainControl`（`Agc`、`AgcConfig`）：平滑起音/释放自动增益控制，内置噪声门限与限幅保护（`0 B / 0 allocs`）。
+  - `Voice3aPipeline`（`Voice3aConfig`、`Voice3aFrameStats`）：统一 `VAD -> ANS -> AGC` 零分配热路径（`ProcessFrameStats`、`ProcessFrame`、`ProcessBuffer`），并通过 `ProcessFrameWithPre` 接入可选外部 AEC 预处理器。
 
 ## 安装
 
@@ -38,7 +44,7 @@
 
 ```toml
 [dependencies]
-audio = { pkg = "lin-community/audio", version = "0.1.13" }
+audio = { pkg = "lin-community/audio", version = "0.2.0" }
 ```
 
 ```bash
@@ -106,6 +112,16 @@ pub fun Main() -> I64 {
 | `BenchResampleSinc44100To32000` | **144.9 us** | 464.5 MB/s | 91.0 KB / 16a |
 | `BenchFlacEncodeStereo16` | **609.5 us** | 6.4 MB/s | 59.4 KB / 29a |
 | `BenchResampleSinc44100To32001Fallback` | **1.3 ms** | 52.7 MB/s | 50.1 KB / 4a |
+
+语音 3A 基准（`audio 0.2.0`，`aarch64-macos`，`Lin 0.22.0`，`--opt speed --time 100ms --samples 3`）：
+
+| 基准项 | 中位数（`0.2.0`） | 吞吐 | 内存分配（`0.2.0`） |
+| --- | ---: | ---: | ---: |
+| `BenchVadDetector256` | **401.6 ns** | 4.75 GB/s | **0 B / 0a** |
+| `BenchVoice3aPipeline256` | **23.3 us** | 83.9 MB/s | **0 B / 0a** |
+| `BenchSpectralAns256` | **23.7 us** | 82.5 MB/s | **0 B / 0a** |
+
+> **AEC 范围说明**：`audio 0.2.0` 在纯 Lin 零 FFI 内核中内置 `VAD`、FFT 谱减法 `ANS` 与平滑 `AGC`；面向扬声器-麦克风硬件回路的完整声学回声消除（AEC）作为可选插件通过 `AudioProcessor` 依赖倒置契约（`Voice3aPipeline.ProcessFrameWithPre`）按需注入。
 
 ```bash
 lin bench --opt speed --time 100ms --samples 3 .

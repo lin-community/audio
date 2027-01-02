@@ -1,0 +1,431 @@
+//! Pure-Lin real-time voice 3A pre-processing pipeline (`AudioProcessor` DIP trait,
+//! energy + ZCR + hangover `VadDetector`, FFT spectral-subtraction `SpectralAns`,
+//! smooth `AutoGainControl` / `Agc`, and reusable-scratch `Voice3aPipeline`).
+//!
+//! Optional acoustic echo cancellation (AEC) plugs in cleanly via `AudioProcessor`
+//! and `Voice3aPipeline.ProcessFrameWithPre` without introducing FFI dependencies.
+
+import core.math
+
+/// Dependency-inversion audio frame processor contract (also the extension point
+/// for optional loudspeaker AEC or custom voice DSP plugins).
+pub trait AudioProcessor {
+	/// Processes a mono PCM frame in place (samples normalized in `[-1.0, 1.0]`).
+	fun ProcessFrame(var self, frame: Slice[F64]) -> Unit ! AudioError
+	/// Resets all internal adaptive state without reallocating scratch buffers.
+	fun Reset(var self)
+}
+
+/// Zero-overhead passthrough `AudioProcessor` (useful as a default/no-op AEC slot).
+pub struct PassthroughProcessor {
+	pub framesProcessed: I64
+}
+
+def PassthroughProcessor {
+	/// Creates a new `PassthroughProcessor`.
+	pub fun New() -> PassthroughProcessor {
+		PassthroughProcessor{ framesProcessed: 0 }
+	}
+}
+
+def PassthroughProcessor: AudioProcessor {
+	pub fun ProcessFrame(var self, frame: Slice[F64]) -> Unit ! AudioError {
+		if frame.Len() == 0 {
+			return .Err(.InvalidParameter("audio frame must be non-empty"))
+		}
+		self.framesProcessed += 1
+		.Ok(.())
+	}
+
+	pub fun Reset(var self) {
+		self.framesProcessed = 0
+	}
+}
+
+@NoGC
+fun ClampF64(v: F64, lo: F64, hi: F64) -> F64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	v
+}
+
+@NoGC
+fun ComputeFrameRms(frame: Slice[F64]) -> F64 {
+	let n = frame.Len()
+	if n <= 0 {
+		return 0.0
+	}
+	var sumSq = 0.0
+	var i: I64 = 0
+	for i < n {
+		let s = frame[i]
+		sumSq += s * s
+		i += 1
+	}
+	math.Sqrt(sumSq / n as F64)
+}
+
+@NoGC
+fun ComputeFrameZcr(frame: Slice[F64]) -> F64 {
+	let n = frame.Len()
+	if n <= 1 {
+		return 0.0
+	}
+	var crossings: I64 = 0
+	var prevNeg = frame[0] < 0.0
+	var i: I64 = 1
+	for i < n {
+		let curNeg = frame[i] < 0.0
+		if curNeg != prevNeg {
+			crossings += 1
+		}
+		prevNeg = curNeg
+		i += 1
+	}
+	crossings as F64 / (n - 1) as F64
+}
+
+// ----------------------------------------------------------------------------
+// Voice Activity Detector (Energy + Zero-Crossing Rate + Hangover)
+// ----------------------------------------------------------------------------
+
+/// Configuration for `VadDetector`.
+pub struct VadConfig {
+	pub sampleRate: I64 = 16000
+	pub energyThreshold: F64 = 0.015
+	pub zcrMin: F64 = 0.005
+	pub zcrMax: F64 = 0.45
+	pub hangoverFrames: I64 = 6
+	pub noiseFloorAlpha: F64 = 0.06
+}
+
+def VadConfig {
+	/// Returns default 16 kHz voice activity detection settings.
+	pub fun Default() -> VadConfig {
+		VadConfig{}
+	}
+
+	/// Validates `VadConfig` invariants.
+	pub fun Validate(self) -> Unit ! AudioError {
+		if self.sampleRate <= 0 {
+			return .Err(.InvalidParameter("VAD sampleRate must be positive"))
+		}
+		if self.energyThreshold <= 0.0 || self.energyThreshold != self.energyThreshold {
+			return .Err(.InvalidParameter("VAD energyThreshold must be positive"))
+		}
+		if self.zcrMin < 0.0 || self.zcrMax > 1.0 || self.zcrMin > self.zcrMax {
+			return .Err(.InvalidParameter("VAD ZCR range must satisfy 0 <= zcrMin <= zcrMax <= 1"))
+		}
+		if self.hangoverFrames < 0 {
+			return .Err(.InvalidParameter("VAD hangoverFrames cannot be negative"))
+		}
+		if self.noiseFloorAlpha <= 0.0 || self.noiseFloorAlpha > 1.0 {
+			return .Err(.InvalidParameter("VAD noiseFloorAlpha must be in (0, 1]"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Per-frame classification output returned by `VadDetector.ProcessFrame`.
+pub struct VadDecision {
+	pub isSpeech: Bool
+	pub rms: F64
+	pub zcr: F64
+	pub noiseFloor: F64
+	pub hangoverRemaining: I64
+}
+
+/// Real-time energy + zero-crossing-rate voice activity detector with hangover smoothing.
+pub struct VadDetector {
+	pub config: VadConfig
+	noiseFloor: F64
+	hangoverRemaining: I64
+	inSpeech: Bool
+	initialized: Bool
+}
+
+def VadDetector {
+	/// Constructs a validated `VadDetector`.
+	pub fun New(cfg: VadConfig) -> VadDetector ! AudioError {
+		try cfg.Validate()
+		.Ok(VadDetector{
+			config: cfg
+			noiseFloor: cfg.energyThreshold * 0.5
+			hangoverRemaining: 0
+			inSpeech: false
+			initialized: false
+		})
+	}
+
+	/// Evaluates a single mono PCM frame (zero heap allocations).
+	pub fun ProcessFrame(var self, frame: Slice[F64]) -> VadDecision ! AudioError {
+		if frame.Len() == 0 {
+			return .Err(.InvalidParameter("VAD frame must be non-empty"))
+		}
+		let rms = ComputeFrameRms(frame)
+		let zcr = ComputeFrameZcr(frame)
+		if !self.initialized {
+			self.noiseFloor = if rms < self.config.energyThreshold {
+				rms
+			} else {
+				self.config.energyThreshold * 0.5
+			}
+			self.initialized = true
+		}
+
+		let adaptiveThresh = self.noiseFloor * 2.5
+		let effThresh = if adaptiveThresh > self.config.energyThreshold {
+			adaptiveThresh
+		} else {
+			self.config.energyThreshold
+		}
+		let zcrOk = zcr >= self.config.zcrMin && zcr <= self.config.zcrMax
+		let strongVoice = rms >= effThresh * 2.2
+		let rawActive = (rms >= effThresh && zcrOk) || strongVoice
+
+		if rawActive {
+			self.inSpeech = true
+			self.hangoverRemaining = self.config.hangoverFrames
+		} else {
+			// Adapt noise floor smoothly during non-speech frames.
+			let a = self.config.noiseFloorAlpha
+			self.noiseFloor = (1.0 - a) * self.noiseFloor + a * rms
+			if self.hangoverRemaining > 0 {
+				self.hangoverRemaining -= 1
+				self.inSpeech = true
+			} else {
+				self.inSpeech = false
+			}
+		}
+
+		.Ok(VadDecision{
+			isSpeech: self.inSpeech
+			rms: rms
+			zcr: zcr
+			noiseFloor: self.noiseFloor
+			hangoverRemaining: self.hangoverRemaining
+		})
+	}
+
+	/// Resets adaptive noise floor and hangover counters.
+	pub fun Reset(var self) {
+		self.noiseFloor = self.config.energyThreshold * 0.5
+		self.hangoverRemaining = 0
+		self.inSpeech = false
+		self.initialized = false
+	}
+
+	/// Returns the most recent speech classification state.
+	@NoGC
+	pub fun IsSpeech(self) -> Bool {
+		self.inSpeech
+	}
+}
+
+// ----------------------------------------------------------------------------
+// FFT Spectral-Subtraction Noise Suppressor (Zero-Alloc Reusable Scratch)
+// ----------------------------------------------------------------------------
+
+/// Configuration for `SpectralAns`.
+pub struct AnsConfig {
+	pub frameSize: I64 = 256
+	pub overSubtraction: F64 = 2.0
+	pub spectralFloor: F64 = 0.08
+	pub noiseAdaptAlpha: F64 = 0.12
+	pub initNoiseFrames: I64 = 4
+}
+
+def AnsConfig {
+	/// Returns default 256-sample FFT spectral-subtraction noise suppression settings.
+	pub fun Default() -> AnsConfig {
+		AnsConfig{}
+	}
+
+	/// Validates `AnsConfig` invariants (`frameSize` power of 2 in `64..=4096`).
+	pub fun Validate(self) -> Unit ! AudioError {
+		if !IsPowerOfTwo(self.frameSize) || self.frameSize < 64 || self.frameSize > FFT_TWIDDLE_TABLE_SIZE {
+			return .Err(.InvalidParameter("ANS frameSize must be a power of 2 in 64..=4096"))
+		}
+		if self.overSubtraction < 0.0 || self.overSubtraction > 8.0 {
+			return .Err(.InvalidParameter("ANS overSubtraction must be in [0, 8]"))
+		}
+		if self.spectralFloor <= 0.0 || self.spectralFloor > 1.0 {
+			return .Err(.InvalidParameter("ANS spectralFloor must be in (0, 1]"))
+		}
+		if self.noiseAdaptAlpha <= 0.0 || self.noiseAdaptAlpha > 1.0 {
+			return .Err(.InvalidParameter("ANS noiseAdaptAlpha must be in (0, 1]"))
+		}
+		if self.initNoiseFrames < 0 {
+			return .Err(.InvalidParameter("ANS initNoiseFrames cannot be negative"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Pure-Lin safe in-place radix-2 Cooley-Tukey FFT/IFFT over caller's reusable `List[Complex]`.
+fun FftInPlaceSafe(buf: List[Complex], cosTable: List[F64], sinTable: List[F64], tableSize: I64, inverse: Bool) {
+	let n = buf.Len()
+	// Bit-reversal permutation.
+	var j: I64 = 0
+	var i: I64 = 1
+	for i < n {
+		var bit = n >> 1
+		for (j & bit) != 0 {
+			j = j ^ bit
+			bit = bit >> 1
+		}
+		j = j ^ bit
+		if i < j {
+			let tmp = buf[i]
+			buf[i] = buf[j]
+			buf[j] = tmp
+		}
+		i += 1
+	}
+
+	let sign = if inverse { 1.0 } else { -1.0 }
+	var size: I64 = 2
+	for size <= n {
+		let half = size >> 1
+		let stride = tableSize / size
+		var start: I64 = 0
+		for start < n {
+			var k: I64 = 0
+			for k < half {
+				let evenIdx = start + k
+				let oddIdx = evenIdx + half
+				let twIdx = k * stride
+				let even = buf[evenIdx]
+				let odd = buf[oddIdx]
+				let wRe = cosTable[twIdx]
+				let wIm = sign * sinTable[twIdx]
+				let tRe = wRe * odd.re - wIm * odd.im
+				let tIm = wRe * odd.im + wIm * odd.re
+				buf[evenIdx] = Complex{ re: even.re + tRe; im: even.im + tIm }
+				buf[oddIdx] = Complex{ re: even.re - tRe; im: even.im - tIm }
+				k += 1
+			}
+			start += size
+		}
+		size = size << 1
+	}
+
+	if inverse {
+		let invN = 1.0 / n as F64
+		var m: I64 = 0
+		for m < n {
+			let c = buf[m]
+			buf[m] = Complex{ re: c.re * invN; im: c.im * invN }
+			m += 1
+		}
+	}
+}
+
+/// Real-time FFT spectral-subtraction acoustic noise suppressor (`ANS`) with reusable scratch buffers.
+pub struct SpectralAns {
+	pub config: AnsConfig
+	fftBuf: List[Complex]
+	noisePower: List[F64]
+	cosTable: List[F64]
+	sinTable: List[F64]
+	tableSize: I64
+	framesSeen: I64
+}
+
+def SpectralAns {
+	/// Constructs a `SpectralAns` preallocating all FFT and noise-profile scratch buffers.
+	pub fun New(cfg: AnsConfig) -> SpectralAns ! AudioError {
+		try cfg.Validate()
+		let n = cfg.frameSize
+		let fftBuf = List[Complex].WithCapacity(n)
+		let noisePower = List[F64].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			fftBuf.Push(Complex{ re: 0.0; im: 0.0 })
+			noisePower.Push(0.0)
+			i += 1
+		}
+		let tw = FftTwiddle()
+		.Ok(SpectralAns{
+			config: cfg
+			fftBuf: fftBuf
+			noisePower: noisePower
+			cosTable: tw.cos
+			sinTable: tw.sin
+			tableSize: FFT_TWIDDLE_TABLE_SIZE
+			framesSeen: 0
+		})
+	}
+
+	/// Suppresses stationary background noise in place using explicit VAD hint (`0 B / 0 allocs`).
+	pub fun ProcessFrameWithVad(var self, frame: Slice[F64], isSpeech: Bool) -> Unit ! AudioError {
+		let n = self.config.frameSize
+		if frame.Len() != n {
+			return .Err(.BufferMismatch("SpectralAns frame length must equal frameSize"))
+		}
+		var i: I64 = 0
+		for i < n {
+			self.fftBuf[i] = Complex{ re: frame[i]; im: 0.0 }
+			i += 1
+		}
+		FftInPlaceSafe(self.fftBuf, self.cosTable, self.sinTable, self.tableSize, false)
+
+		let learning = self.framesSeen < self.config.initNoiseFrames || !isSpeech
+		let alpha = self.config.noiseAdaptAlpha
+		let beta = self.config.overSubtraction
+		let floorGain = self.config.spectralFloor
+
+		var k: I64 = 0
+		for k < n {
+			let c = self.fftBuf[k]
+			let power = c.re * c.re + c.im * c.im
+			if learning {
+				if self.framesSeen == 0 {
+					self.noisePower[k] = power
+				} else {
+					self.noisePower[k] = (1.0 - alpha) * self.noisePower[k] + alpha * power
+				}
+			}
+			let np = self.noisePower[k]
+			var gain = 1.0
+			if power > 1e-18 && np > 0.0 {
+				let ratio = np / power
+				let sub = 1.0 - beta * math.Sqrt(ratio)
+				gain = ClampF64(sub, floorGain, 1.0)
+			} else if np > 0.0 {
+				gain = floorGain
+			}
+			self.fftBuf[k] = Complex{ re: c.re * gain; im: c.im * gain }
+			k += 1
+		}
+
+		FftInPlaceSafe(self.fftBuf, self.cosTable, self.sinTable, self.tableSize, true)
+		var m: I64 = 0
+		for m < n {
+			frame[m] = ClampF64(self.fftBuf[m].re, -1.0, 1.0)
+			m += 1
+		}
+		self.framesSeen += 1
+		.Ok(.())
+	}
+}
+
+def SpectralAns: AudioProcessor {
+	pub fun ProcessFrame(var self, frame: Slice[F64]) -> Unit ! AudioError {
+		let isSpeech = self.framesSeen >= self.config.initNoiseFrames
+		self.ProcessFrameWithVad(frame, isSpeech)
+	}
+
+	pub fun Reset(var self) {
+		var i: I64 = 0
+		for i < self.noisePower.Len() {
+			self.noisePower[i] = 0.0
+			i += 1
+		}
+		self.framesSeen = 0
+	}
+}
